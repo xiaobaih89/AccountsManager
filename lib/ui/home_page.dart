@@ -16,6 +16,23 @@ class HomePage extends StatefulWidget {
 
 class _HomePageState extends State<HomePage> {
   int _idx = 0;
+  bool _enteredDownloaded = false;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _tryInitialDownload());
+  }
+
+  Future<void> _tryInitialDownload() async {
+    if (_enteredDownloaded) return;
+    _enteredDownloaded = true;
+    if (!widget.state.isUnlocked) return;
+    if (!await widget.state.isS3Configured) return;
+    try {
+      await widget.state.runCloudDownloadOnly();
+    } catch (_) {/* 静默 */}
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -25,18 +42,22 @@ class _HomePageState extends State<HomePage> {
       SettingsPage(state: widget.state),
     ];
 
-    return Scaffold(
-      body: pages[_idx],
-      bottomNavigationBar: NavigationBar(
-        selectedIndex: _idx,
-        onDestinationSelected: (v) => setState(() => _idx = v),
-        destinations: const [
-          NavigationDestination(icon: Icon(Icons.vpn_key), label: '账号'),
-          NavigationDestination(icon: Icon(Icons.lock), label: '私密笔记'),
-          NavigationDestination(icon: Icon(Icons.settings), label: '设置'),
-        ],
-      ),
+    return ListenableBuilder(
+      listenable: widget.state,
+      builder: (context, _) {
+        return Scaffold(
+          body: pages[_idx],
+          bottomNavigationBar: NavigationBar(
+            selectedIndex: _idx,
+            onDestinationSelected: (v) => setState(() => _idx = v),
+            destinations: const [
+              NavigationDestination(icon: Icon(Icons.vpn_key), label: '账号'),
+              NavigationDestination(icon: Icon(Icons.lock), label: '私密笔记'),
+              NavigationDestination(icon: Icon(Icons.settings), label: '设置'),
+            ],
+          ),
+        );
+      },
     );
   }
 }
-

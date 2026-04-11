@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../app_state.dart';
+import 'widgets/obscuring_text_field.dart';
 
 class UnlockPage extends StatefulWidget {
   const UnlockPage({super.key, required this.state});
@@ -50,14 +51,13 @@ class _UnlockPageState extends State<UnlockPage> {
                 ),
                 const SizedBox(height: 8),
                 Text(
-                  '输入 PIN 进入。PIN 输错也能进，但解不开的数据会显示为空。',
+                  '不同 PIN 视为不同用户：各自库、设置与云端前缀。请输入对应 PIN。',
                   style: Theme.of(context).textTheme.bodyMedium,
                   textAlign: TextAlign.center,
                 ),
                 const SizedBox(height: 24),
-                TextField(
+                ObscuringTextField(
                   controller: _pinCtrl,
-                  obscureText: true,
                   decoration: const InputDecoration(
                     labelText: 'PIN',
                     border: OutlineInputBorder(),

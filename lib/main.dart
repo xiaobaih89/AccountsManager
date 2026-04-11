@@ -5,7 +5,6 @@ import 'package:sqlite3_flutter_libs/sqlite3_flutter_libs.dart';
 
 import 'app_state.dart';
 import 'ui/home_page.dart';
-import 'ui/s3_auto_sync_host.dart';
 import 'ui/unlock_page.dart';
 
 Future<void> main() async {
@@ -53,9 +52,7 @@ class _AccountsManagerAppState extends State<AccountsManagerApp> {
               : AnimatedBuilder(
                   animation: state,
                   builder: (context, _) {
-                    return state.isUnlocked
-                        ? S3AutoSyncHost(state: state, child: HomePage(state: state))
-                        : UnlockPage(state: state);
+                    return state.isUnlocked ? HomePage(state: state) : UnlockPage(state: state);
                   },
                 ),
         );
@@ -63,4 +60,3 @@ class _AccountsManagerAppState extends State<AccountsManagerApp> {
     );
   }
 }
-

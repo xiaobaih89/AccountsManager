@@ -1,91 +1,150 @@
-import 'dart:convert';
-import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'portable_database.dart';
+
+/// 按 PIN 派生的 [userId]（16 位十六进制）隔离配置与安全存储键；本机 PBKDF2 盐与可迁移库一致（[PortableDatabase.exportSalt]）。
 class SettingsService {
-  SettingsService(this._prefs, this._secure);
+  SettingsService(this._prefs, this._secure, this._userId);
 
   final SharedPreferences _prefs;
   final FlutterSecureStorage _secure;
+  final String _userId;
 
-  static Future<SettingsService> load() async {
-    final prefs = await SharedPreferences.getInstance();
-    const secure = FlutterSecureStorage();
-    return SettingsService(prefs, secure);
+  /// 与可迁移库相同的固定盐 `whosyourdaddy`。
+  static Uint8List get fixedLocalSalt => PortableDatabase.exportSalt;
+
+  static Future<SettingsService> loadForUser(
+    SharedPreferences prefs,
+    FlutterSecureStorage secure,
+    String userId,
+  ) async {
+    return SettingsService(prefs, secure, userId);
   }
 
-  static const _kSalt = 'crypto.salt.b64';
+  String _k(String key) => 'u_${_userId}_$key';
+
   static const _kScreenshotBlock = 'security.block_screenshot';
   static const _kClipboardClearSeconds = 'security.clipboard_clear_seconds';
   static const _kS3Endpoint = 's3.endpoint';
   static const _kS3Region = 's3.region';
   static const _kS3Bucket = 's3.bucket';
-  static const _kS3Prefix = 's3.prefix';
+  /// 仅保存「文件夹名」一段，如 `accounts_manager`，不含用户 ID。
+  static const _kS3FolderBase = 's3.prefix';
   static const _kS3PathStyle = 's3.path_style';
-  static const _kS3AutoSync = 's3.auto_sync';
   static const _kS3LastSyncOkMs = 's3.last_sync_ok_epoch_ms';
-  static const _kS3AccessKey = 's3.access_key';
-  static const _kS3SecretKey = 's3.secret_key';
 
-  Uint8List getOrCreateSalt() {
-    final b64 = _prefs.getString(_kSalt);
-    if (b64 != null) return base64Decode(b64);
-    final rnd = Random.secure();
-    final bytes = Uint8List(16);
-    for (var i = 0; i < bytes.length; i++) {
-      bytes[i] = rnd.nextInt(256);
+  String _secureKey(String base) => 'u_${_userId}_$base';
+
+  /// 是否已保存过对象前缀中的「文件夹」配置。
+  bool get hasUserS3FolderBaseKey => _prefs.containsKey(_k(_kS3FolderBase));
+
+  /// 用户可编辑的云上「根文件夹」名（默认 `accounts_manager`），实际对象路径见 [effectiveObjectPrefix]。
+  String get s3FolderBase {
+    final v = _prefs.getString(_k(_kS3FolderBase));
+    if (v != null && v.trim().isNotEmpty) {
+      return _normalizeFolderSegment(v);
     }
-    _prefs.setString(_kSalt, base64Encode(bytes));
-    return bytes;
+    return 'accounts_manager';
   }
 
-  bool get blockScreenshot => _prefs.getBool(_kScreenshotBlock) ?? false;
-  Future<void> setBlockScreenshot(bool v) => _prefs.setBool(_kScreenshotBlock, v);
+  Future<void> setS3FolderBase(String v) async {
+    await _prefs.setString(_k(_kS3FolderBase), _normalizeFolderSegment(v));
+  }
 
-  int get clipboardClearSeconds => _prefs.getInt(_kClipboardClearSeconds) ?? 15;
-  Future<void> setClipboardClearSeconds(int seconds) => _prefs.setInt(_kClipboardClearSeconds, seconds);
+  /// 实际 S3 对象键前缀：`{文件夹}/{16位用户ID}`，用户不可见 ID 段。
+  String get effectiveObjectPrefix {
+    final b = s3FolderBase;
+    return '$b/$_userId';
+  }
 
-  String get s3Endpoint => _prefs.getString(_kS3Endpoint) ?? '';
-  Future<void> setS3Endpoint(String v) => _prefs.setString(_kS3Endpoint, v.trim());
+  static String _normalizeFolderSegment(String v) {
+    var s = v.trim().replaceAll(r'\', '/');
+    while (s.startsWith('/')) {
+      s = s.substring(1);
+    }
+    while (s.endsWith('/')) {
+      s = s.substring(0, s.length - 1);
+    }
+    return s.isEmpty ? 'accounts_manager' : s;
+  }
 
-  String get s3Region => _prefs.getString(_kS3Region) ?? '';
-  Future<void> setS3Region(String v) => _prefs.setString(_kS3Region, v.trim());
+  Uint8List get localPbkdf2Salt => fixedLocalSalt;
 
-  String get s3Bucket => _prefs.getString(_kS3Bucket) ?? '';
-  Future<void> setS3Bucket(String v) => _prefs.setString(_kS3Bucket, v.trim());
+  @Deprecated('使用 fixedLocalSalt / localPbkdf2Salt')
+  Uint8List getOrCreateSalt() => fixedLocalSalt;
 
-  String get s3Prefix => _prefs.getString(_kS3Prefix) ?? 'accounts_manager';
-  Future<void> setS3Prefix(String v) => _prefs.setString(_kS3Prefix, v.trim().isEmpty ? 'accounts_manager' : v.trim());
+  bool get blockScreenshot => _prefs.getBool(_k(_kScreenshotBlock)) ?? false;
+  Future<void> setBlockScreenshot(bool v) => _prefs.setBool(_k(_kScreenshotBlock), v);
 
-  /// true：路径风格 `endpoint/bucket/key`；false：虚拟主机 `bucket.endpoint/key`（部分国内网关仅支持后者）。
-  bool get s3UsePathStyle => _prefs.getBool(_kS3PathStyle) ?? true;
-  Future<void> setS3UsePathStyle(bool v) => _prefs.setBool(_kS3PathStyle, v);
+  int get clipboardClearSeconds => _prefs.getInt(_k(_kClipboardClearSeconds)) ?? 15;
+  Future<void> setClipboardClearSeconds(int seconds) => _prefs.setInt(_k(_kClipboardClearSeconds), seconds);
 
-  /// 启动/回到前台时自动同步（有 1 分钟最小间隔；仅在前台生命周期触发）。
-  bool get s3AutoSync => _prefs.getBool(_kS3AutoSync) ?? false;
-  Future<void> setS3AutoSync(bool v) => _prefs.setBool(_kS3AutoSync, v);
+  String get s3Endpoint => _prefs.getString(_k(_kS3Endpoint)) ?? '';
+  Future<void> setS3Endpoint(String v) => _prefs.setString(_k(_kS3Endpoint), v.trim());
 
-  /// 最近一次**成功**完成 S3 同步的 UTC 毫秒时间戳（Epoch ms）。
+  String get s3Region => _prefs.getString(_k(_kS3Region)) ?? '';
+  Future<void> setS3Region(String v) => _prefs.setString(_k(_kS3Region), v.trim());
+
+  String get s3Bucket => _prefs.getString(_k(_kS3Bucket)) ?? '';
+  Future<void> setS3Bucket(String v) => _prefs.setString(_k(_kS3Bucket), v.trim());
+
+  bool get s3UsePathStyle => _prefs.getBool(_k(_kS3PathStyle)) ?? true;
+  Future<void> setS3UsePathStyle(bool v) => _prefs.setBool(_k(_kS3PathStyle), v);
+
   int? get s3LastSyncSuccessEpochMs {
-    final v = _prefs.getInt(_kS3LastSyncOkMs);
+    final v = _prefs.getInt(_k(_kS3LastSyncOkMs));
     if (v == null || v <= 0) return null;
     return v;
   }
 
-  Future<void> setS3LastSyncSuccessEpochMs(int utcMs) => _prefs.setInt(_kS3LastSyncOkMs, utcMs);
+  Future<void> setS3LastSyncSuccessEpochMs(int utcMs) => _prefs.setInt(_k(_kS3LastSyncOkMs), utcMs);
 
-  Future<void> setS3AccessKey(String v) => _secure.write(key: _kS3AccessKey, value: v.trim());
-  Future<void> setS3SecretKey(String v) => _secure.write(key: _kS3SecretKey, value: v.trim());
+  static const _kS3AccessKey = 's3.access_key';
+  static const _kS3SecretKey = 's3.secret_key';
 
-  Future<String> getS3AccessKey() async => (await _secure.read(key: _kS3AccessKey))?.trim() ?? '';
-  Future<String> getS3SecretKey() async => (await _secure.read(key: _kS3SecretKey))?.trim() ?? '';
+  Future<void> setS3AccessKey(String v) => _secure.write(key: _secureKey(_kS3AccessKey), value: v.trim());
+  Future<void> setS3SecretKey(String v) => _secure.write(key: _secureKey(_kS3SecretKey), value: v.trim());
+
+  Future<String> getS3AccessKey() async => (await _secure.read(key: _secureKey(_kS3AccessKey)))?.trim() ?? '';
+  Future<String> getS3SecretKey() async => (await _secure.read(key: _secureKey(_kS3SecretKey)))?.trim() ?? '';
 
   Future<void> clearS3Keys() async {
-    await _secure.delete(key: _kS3AccessKey);
-    await _secure.delete(key: _kS3SecretKey);
+    await _secure.delete(key: _secureKey(_kS3AccessKey));
+    await _secure.delete(key: _secureKey(_kS3SecretKey));
+  }
+
+  /// 将 [fromUserId] 的本机偏好与安全存储（S3 密钥等）复制到当前用户（目标用户）。
+  /// 用于「切换到新 PIN」且目标在本机尚无可识别账户时，沿用当前会话的连接与选项。
+  Future<void> copySettingsFromUser(String fromUserId) async {
+    final src = SettingsService(_prefs, _secure, fromUserId);
+    await setBlockScreenshot(src.blockScreenshot);
+    await setClipboardClearSeconds(src.clipboardClearSeconds);
+    await setS3Endpoint(src.s3Endpoint);
+    await setS3Region(src.s3Region);
+    await setS3Bucket(src.s3Bucket);
+    await setS3UsePathStyle(src.s3UsePathStyle);
+    if (src.hasUserS3FolderBaseKey) {
+      await setS3FolderBase(src.s3FolderBase);
+    }
+    final last = src.s3LastSyncSuccessEpochMs;
+    if (last != null && last > 0) {
+      await setS3LastSyncSuccessEpochMs(last);
+    }
+    final ak = await src.getS3AccessKey();
+    final sk = await src.getS3SecretKey();
+    await setS3AccessKey(ak);
+    await setS3SecretKey(sk);
+  }
+
+  static Future<void> clearAllKeysForUser(SharedPreferences prefs, String userId) async {
+    final prefix = 'u_${userId}_';
+    for (final k in prefs.getKeys().toList()) {
+      if (k.startsWith(prefix)) {
+        await prefs.remove(k);
+      }
+    }
   }
 }
-

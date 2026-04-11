@@ -18,6 +18,7 @@ class NotesPage extends StatefulWidget {
 class _NotesPageState extends State<NotesPage> {
   final _searchCtrl = TextEditingController();
   Timer? _debounce;
+  bool _toolbarRefreshBusy = false;
 
   @override
   void dispose() {
@@ -44,14 +45,63 @@ class _NotesPageState extends State<NotesPage> {
     return list;
   }
 
+  Future<void> _onRefresh() async {
+    await widget.state.reload();
+    if (!mounted) return;
+    if (await widget.state.isS3Configured) {
+      await widget.state.runCloudDownloadOnly();
+    }
+  }
+
+  Future<void> _refreshFromToolbar() async {
+    if (_toolbarRefreshBusy) return;
+    setState(() => _toolbarRefreshBusy = true);
+    try {
+      await _onRefresh();
+    } finally {
+      if (mounted) setState(() => _toolbarRefreshBusy = false);
+    }
+  }
+
+  Future<void> _showConflictDialog(PrivateNote n) async {
+    final choice = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('云端与本地不一致'),
+        content: Text('笔记：${n.title.isEmpty ? n.guid : n.title}'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, 'local'), child: const Text('应用本地')),
+          TextButton(onPressed: () => Navigator.pop(ctx, 'remote'), child: const Text('应用云端')),
+          TextButton(onPressed: () => Navigator.pop(ctx, 'both'), child: const Text('保留两者')),
+          TextButton(onPressed: () => Navigator.pop(ctx, 'skip'), child: const Text('暂不处理')),
+        ],
+      ),
+    );
+    if (!mounted || choice == null) return;
+    try {
+      if (choice == 'local') await widget.state.resolveConflictApplyLocal(n.guid);
+      if (choice == 'remote') await widget.state.resolveConflictApplyRemote(n.guid);
+      if (choice == 'both') await widget.state.resolveConflictKeepBoth(n.guid);
+      if (choice == 'skip') widget.state.removeConflictFlag(n.guid);
+    } catch (e) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('处理失败：$e')));
+    }
+  }
+
   Future<void> _openEditor({PrivateNote? existing}) async {
+    Map<String, Object?>? plainBefore;
+    if (existing != null) {
+      plainBefore = existing.toJson();
+    }
     final result = await showDialog<_NoteEditorResult>(
       context: context,
       builder: (_) => _NoteEditorDialog(existing: existing),
     );
     if (result == null) return;
     if (existing == null) {
-      await widget.state.vault.createNote(title: result.title, content: result.content, tags: result.tags);
+      final created = await widget.state.vault.createNote(title: result.title, content: result.content, tags: result.tags);
+      await widget.state.reload();
+      await widget.state.afterRecordSaved(created.guid);
     } else {
       await widget.state.vault.updateNote(PrivateNote(
         guid: existing.guid,
@@ -61,17 +111,27 @@ class _NotesPageState extends State<NotesPage> {
         tags: result.tags,
         isPinned: existing.isPinned,
       ));
+      await widget.state.reload();
+      await widget.state.afterRecordSaved(existing.guid, plainBefore: plainBefore);
     }
-    await widget.state.reload();
+    if (mounted) setState(() {});
   }
 
   @override
   Widget build(BuildContext context) {
     final items = _filtered();
+    final conflicts = widget.state.cloudConflictGuids;
     return Scaffold(
       appBar: AppBar(
         title: const Text('私密笔记'),
         actions: [
+          IconButton(
+            tooltip: '重新载入（已配云同步则仅下载）；触摸屏可从列表顶部下拉',
+            onPressed: _toolbarRefreshBusy ? null : _refreshFromToolbar,
+            icon: _toolbarRefreshBusy
+                ? const SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2))
+                : const Icon(Icons.refresh),
+          ),
           IconButton(onPressed: () => _openEditor(), icon: const Icon(Icons.add)),
         ],
       ),
@@ -91,54 +151,76 @@ class _NotesPageState extends State<NotesPage> {
             ),
           ),
           Expanded(
-            child: items.isEmpty
-                ? const Center(child: Text('暂无可解密的笔记'))
-                : ListView.separated(
-                    itemCount: items.length,
-                    separatorBuilder: (_, __) => const Divider(height: 1),
-                    itemBuilder: (context, i) {
-                      final n = items[i];
-                      return ListTile(
-                        leading: Icon(n.isPinned ? Icons.push_pin : Icons.lock),
-                        title: Text(n.title.isEmpty ? '(未命名)' : n.title),
-                        subtitle: Text(daysAgoText(n.updatedAt)),
-                        onTap: () => _openEditor(existing: n),
-                        trailing: PopupMenuButton<String>(
-                          onSelected: (v) async {
-                            if (v == 'pin') {
-                              await widget.state.vault.togglePinnedNote(n);
-                              await widget.state.reload();
-                            }
-                            if (v == 'edit') await _openEditor(existing: n);
-                            if (v == 'del') {
-                              if (!context.mounted) return;
-                              final ok = await showDialog<bool>(
-                                    context: context,
-                                    builder: (dialogContext) => AlertDialog(
-                                      title: const Text('删除笔记？'),
-                                      content: Text('将删除：${n.title}'),
-                                      actions: [
-                                        TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('取消')),
-                                        FilledButton(onPressed: () => Navigator.pop(dialogContext, true), child: const Text('删除')),
-                                      ],
-                                    ),
-                                  ) ??
-                                  false;
-                              if (ok) {
-                                await widget.state.vault.deleteNote(n.guid);
-                                await widget.state.reload();
-                              }
-                            }
-                          },
-                          itemBuilder: (context) => [
-                            PopupMenuItem(value: 'pin', child: Text(n.isPinned ? '取消置顶' : '置顶')),
-                            const PopupMenuItem(value: 'edit', child: Text('编辑')),
-                            const PopupMenuItem(value: 'del', child: Text('删除')),
-                          ],
-                        ),
-                      );
-                    },
-                  ),
+            child: RefreshIndicator(
+              onRefresh: _onRefresh,
+              child: items.isEmpty
+                  ? ListView(
+                      physics: const AlwaysScrollableScrollPhysics(),
+                      children: const [
+                        SizedBox(height: 120),
+                        Center(child: Text('暂无可解密的笔记')),
+                      ],
+                    )
+                  : ListView.separated(
+                      physics: const AlwaysScrollableScrollPhysics(),
+                      itemCount: items.length,
+                      separatorBuilder: (_, __) => const Divider(height: 1),
+                      itemBuilder: (context, i) {
+                        final n = items[i];
+                        final warn = conflicts.contains(n.guid);
+                        return ListTile(
+                          leading: Icon(n.isPinned ? Icons.push_pin : Icons.lock),
+                          title: Text(n.title.isEmpty ? '(未命名)' : n.title),
+                          subtitle: Text(daysAgoText(n.updatedAt)),
+                          onTap: () => _openEditor(existing: n),
+                          trailing: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              if (warn)
+                                IconButton(
+                                  tooltip: '云不一致',
+                                  icon: const Icon(Icons.warning_amber_rounded, color: Colors.amber),
+                                  onPressed: () => _showConflictDialog(n),
+                                ),
+                              PopupMenuButton<String>(
+                                onSelected: (v) async {
+                                  if (v == 'pin') {
+                                    await widget.state.vault.togglePinnedNote(n);
+                                    await widget.state.reload();
+                                  }
+                                  if (v == 'edit') await _openEditor(existing: n);
+                                  if (v == 'del') {
+                                    if (!context.mounted) return;
+                                    final ok = await showDialog<bool>(
+                                          context: context,
+                                          builder: (dialogContext) => AlertDialog(
+                                            title: const Text('删除笔记？'),
+                                            content: Text('将删除：${n.title}'),
+                                            actions: [
+                                              TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('取消')),
+                                              FilledButton(onPressed: () => Navigator.pop(dialogContext, true), child: const Text('删除')),
+                                            ],
+                                          ),
+                                        ) ??
+                                        false;
+                                    if (ok) {
+                                      await widget.state.vault.deleteNote(n.guid);
+                                      await widget.state.reload();
+                                    }
+                                  }
+                                },
+                                itemBuilder: (context) => [
+                                  PopupMenuItem(value: 'pin', child: Text(n.isPinned ? '取消置顶' : '置顶')),
+                                  const PopupMenuItem(value: 'edit', child: Text('编辑')),
+                                  const PopupMenuItem(value: 'del', child: Text('删除')),
+                                ],
+                              ),
+                            ],
+                          ),
+                        );
+                      },
+                    ),
+            ),
           ),
         ],
       ),
@@ -217,4 +299,3 @@ class _NoteEditorDialogState extends State<_NoteEditorDialog> {
     );
   }
 }
-

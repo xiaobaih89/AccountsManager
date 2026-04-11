@@ -7,6 +7,7 @@ import '../../app_state.dart';
 import '../../core/password_generator.dart';
 import '../../core/records.dart';
 import '../time_utils.dart';
+import '../widgets/obscuring_text_field.dart';
 
 class AccountsPage extends StatefulWidget {
   const AccountsPage({super.key, required this.state});
@@ -20,6 +21,7 @@ class AccountsPage extends StatefulWidget {
 class _AccountsPageState extends State<AccountsPage> {
   final _searchCtrl = TextEditingController();
   Timer? _debounce;
+  bool _toolbarRefreshBusy = false;
 
   @override
   void dispose() {
@@ -49,7 +51,6 @@ class _AccountsPageState extends State<AccountsPage> {
 
     list.sort((x, y) {
       if (x.isPinned != y.isPinned) return x.isPinned ? -1 : 1;
-      // Common-first heuristic: higher useCount then newer lastUsedAt then updatedAt
       final uc = y.useCount.compareTo(x.useCount);
       if (uc != 0) return uc;
       final lx = x.lastUsedAt ?? 0;
@@ -61,12 +62,30 @@ class _AccountsPageState extends State<AccountsPage> {
     return list;
   }
 
+  Future<void> _onRefresh() async {
+    await widget.state.reload();
+    if (!mounted) return;
+    if (await widget.state.isS3Configured) {
+      await widget.state.runCloudDownloadOnly();
+    }
+  }
+
+  /// 桌面端无法用鼠标「下拉」触发 [RefreshIndicator]，用工具栏按钮执行相同逻辑。
+  Future<void> _refreshFromToolbar() async {
+    if (_toolbarRefreshBusy) return;
+    setState(() => _toolbarRefreshBusy = true);
+    try {
+      await _onRefresh();
+    } finally {
+      if (mounted) setState(() => _toolbarRefreshBusy = false);
+    }
+  }
+
   Future<void> _copy(String label, String text) async {
     await Clipboard.setData(ClipboardData(text: text));
     final seconds = widget.state.settings.clipboardClearSeconds;
     if (seconds > 0) {
       Future.delayed(Duration(seconds: seconds), () async {
-        // Best-effort clear: only clear if still same content.
         final current = await Clipboard.getData(Clipboard.kTextPlain);
         if (current?.text == text) {
           await Clipboard.setData(const ClipboardData(text: ''));
@@ -78,14 +97,43 @@ class _AccountsPageState extends State<AccountsPage> {
     }
   }
 
+  Future<void> _showConflictDialog(AccountRecord a) async {
+    final choice = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('云端与本地不一致'),
+        content: Text('条目：${a.title.isEmpty ? a.guid : a.title}'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, 'local'), child: const Text('应用本地')),
+          TextButton(onPressed: () => Navigator.pop(ctx, 'remote'), child: const Text('应用云端')),
+          TextButton(onPressed: () => Navigator.pop(ctx, 'both'), child: const Text('保留两者')),
+          TextButton(onPressed: () => Navigator.pop(ctx, 'skip'), child: const Text('暂不处理')),
+        ],
+      ),
+    );
+    if (!mounted || choice == null) return;
+    try {
+      if (choice == 'local') await widget.state.resolveConflictApplyLocal(a.guid);
+      if (choice == 'remote') await widget.state.resolveConflictApplyRemote(a.guid);
+      if (choice == 'both') await widget.state.resolveConflictKeepBoth(a.guid);
+      if (choice == 'skip') widget.state.removeConflictFlag(a.guid);
+    } catch (e) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('处理失败：$e')));
+    }
+  }
+
   Future<void> _openEditor({AccountRecord? existing}) async {
+    Map<String, Object?>? plainBefore;
+    if (existing != null) {
+      plainBefore = existing.toJson();
+    }
     final result = await showDialog<_AccountEditorResult>(
       context: context,
       builder: (_) => _AccountEditorDialog(existing: existing),
     );
     if (result == null) return;
     if (existing == null) {
-      await widget.state.vault.createAccount(
+      final created = await widget.state.vault.createAccount(
         title: result.title,
         username: result.username,
         password: result.password,
@@ -94,27 +142,39 @@ class _AccountsPageState extends State<AccountsPage> {
         tags: result.tags,
         remark: result.remark,
       );
+      await widget.state.reload();
+      await widget.state.afterRecordSaved(created.guid);
     } else {
       await widget.state.vault.updateAccount(existing.copyWith(
-            title: result.title,
-            username: result.username,
-            password: result.password,
-            phone: result.phone,
-            email: result.email,
-            tags: result.tags,
-            remark: result.remark,
-          ));
+        title: result.title,
+        username: result.username,
+        password: result.password,
+        phone: result.phone,
+        email: result.email,
+        tags: result.tags,
+        remark: result.remark,
+      ));
+      await widget.state.reload();
+      await widget.state.afterRecordSaved(existing.guid, plainBefore: plainBefore);
     }
-    await widget.state.reload();
+    if (mounted) setState(() {});
   }
 
   @override
   Widget build(BuildContext context) {
     final items = _filtered();
+    final conflicts = widget.state.cloudConflictGuids;
     return Scaffold(
       appBar: AppBar(
         title: const Text('账号'),
         actions: [
+          IconButton(
+            tooltip: '重新载入（已配云同步则仅下载）；触摸屏可从列表顶部下拉',
+            onPressed: _toolbarRefreshBusy ? null : _refreshFromToolbar,
+            icon: _toolbarRefreshBusy
+                ? const SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2))
+                : const Icon(Icons.refresh),
+          ),
           IconButton(
             tooltip: '新增',
             onPressed: () => _openEditor(),
@@ -142,63 +202,99 @@ class _AccountsPageState extends State<AccountsPage> {
             ),
           ),
           Expanded(
-            child: items.isEmpty
-                ? const Center(child: Text('暂无可解密的账号数据'))
-                : ListView.separated(
-                    itemCount: items.length,
-                    separatorBuilder: (_, __) => const Divider(height: 1),
-                    itemBuilder: (context, i) {
-                      final a = items[i];
-                      return ListTile(
-                        title: Text(a.title.isEmpty ? '(未命名)' : a.title),
-                        subtitle: Text('${a.username}  ·  ${daysAgoText(a.updatedAt)}'),
-                        leading: Icon(a.isPinned ? Icons.push_pin : Icons.vpn_key),
-                        trailing: PopupMenuButton<String>(
-                          onSelected: (v) async {
-                            if (v == 'copy_user') await _copy('账号', a.username);
-                            if (v == 'copy_pass') {
-                              await _copy('密码', a.password);
-                              await widget.state.vault.markAccountUsed(a);
-                              await widget.state.reload();
-                            }
-                            if (v == 'pin') {
-                              await widget.state.vault.togglePinnedAccount(a);
-                              await widget.state.reload();
-                            }
-                            if (v == 'edit') await _openEditor(existing: a);
-                            if (v == 'del') {
-                              if (!context.mounted) return;
-                              final ok = await showDialog<bool>(
-                                    context: context,
-                                    builder: (dialogContext) => AlertDialog(
-                                      title: const Text('删除账号？'),
-                                      content: Text('将删除：${a.title}'),
-                                      actions: [
-                                        TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('取消')),
-                                        FilledButton(onPressed: () => Navigator.pop(dialogContext, true), child: const Text('删除')),
-                                      ],
-                                    ),
-                                  ) ??
-                                  false;
-                              if (ok) {
-                                await widget.state.vault.deleteAccount(a.guid);
-                                await widget.state.reload();
-                              }
-                            }
-                          },
-                          itemBuilder: (context) => [
-                            const PopupMenuItem(value: 'copy_user', child: Text('复制账号')),
-                            const PopupMenuItem(value: 'copy_pass', child: Text('复制密码')),
-                            PopupMenuItem(value: 'pin', child: Text(a.isPinned ? '取消置顶' : '置顶')),
-                            const PopupMenuDivider(),
-                            const PopupMenuItem(value: 'edit', child: Text('编辑')),
-                            const PopupMenuItem(value: 'del', child: Text('删除')),
-                          ],
-                        ),
-                        onTap: () => _openDetails(a),
-                      );
-                    },
-                  ),
+            child: RefreshIndicator(
+              onRefresh: _onRefresh,
+              child: items.isEmpty
+                  ? ListView(
+                      physics: const AlwaysScrollableScrollPhysics(),
+                      children: const [
+                        SizedBox(height: 120),
+                        Center(child: Text('暂无可解密的账号数据')),
+                      ],
+                    )
+                  : ListView.separated(
+                      physics: const AlwaysScrollableScrollPhysics(),
+                      itemCount: items.length,
+                      separatorBuilder: (_, __) => const Divider(height: 1),
+                      itemBuilder: (context, i) {
+                        final a = items[i];
+                        final warn = conflicts.contains(a.guid);
+                        return ListTile(
+                          title: Text(a.title.isEmpty ? '(未命名)' : a.title),
+                          subtitle: Text('${a.username}  ·  ${daysAgoText(a.updatedAt)}'),
+                          leading: Icon(a.isPinned ? Icons.push_pin : Icons.vpn_key),
+                          trailing: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              IconButton(
+                                tooltip: '复制账号',
+                                icon: const Icon(Icons.person_outline),
+                                onPressed: () => _copy('账号', a.username),
+                              ),
+                              IconButton(
+                                tooltip: '复制密码',
+                                icon: const Icon(Icons.key_outlined),
+                                onPressed: () async {
+                                  await _copy('密码', a.password);
+                                  await widget.state.vault.markAccountUsed(a);
+                                  await widget.state.reload();
+                                },
+                              ),
+                              if (warn)
+                                IconButton(
+                                  tooltip: '云不一致',
+                                  icon: const Icon(Icons.warning_amber_rounded, color: Colors.amber),
+                                  onPressed: () => _showConflictDialog(a),
+                                ),
+                              PopupMenuButton<String>(
+                                onSelected: (v) async {
+                                  if (v == 'copy_user') await _copy('账号', a.username);
+                                  if (v == 'copy_pass') {
+                                    await _copy('密码', a.password);
+                                    await widget.state.vault.markAccountUsed(a);
+                                    await widget.state.reload();
+                                  }
+                                  if (v == 'pin') {
+                                    await widget.state.vault.togglePinnedAccount(a);
+                                    await widget.state.reload();
+                                  }
+                                  if (v == 'edit') await _openEditor(existing: a);
+                                  if (v == 'del') {
+                                    if (!context.mounted) return;
+                                    final ok = await showDialog<bool>(
+                                          context: context,
+                                          builder: (dialogContext) => AlertDialog(
+                                            title: const Text('删除账号？'),
+                                            content: Text('将删除：${a.title}'),
+                                            actions: [
+                                              TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('取消')),
+                                              FilledButton(onPressed: () => Navigator.pop(dialogContext, true), child: const Text('删除')),
+                                            ],
+                                          ),
+                                        ) ??
+                                        false;
+                                    if (ok) {
+                                      await widget.state.vault.deleteAccount(a.guid);
+                                      await widget.state.reload();
+                                    }
+                                  }
+                                },
+                                itemBuilder: (context) => [
+                                  const PopupMenuItem(value: 'copy_user', child: Text('复制账号')),
+                                  const PopupMenuItem(value: 'copy_pass', child: Text('复制密码')),
+                                  PopupMenuItem(value: 'pin', child: Text(a.isPinned ? '取消置顶' : '置顶')),
+                                  const PopupMenuDivider(),
+                                  const PopupMenuItem(value: 'edit', child: Text('编辑')),
+                                  const PopupMenuItem(value: 'del', child: Text('删除')),
+                                ],
+                              ),
+                            ],
+                          ),
+                          onTap: () => _openDetails(a),
+                        );
+                      },
+                    ),
+            ),
           ),
         ],
       ),
@@ -308,7 +404,7 @@ class _AccountEditorDialogState extends State<_AccountEditorDialog> {
   late final tags = TextEditingController(text: (widget.existing?.tags ?? const <String>[]).join(','));
   late final remark = TextEditingController(text: widget.existing?.remark ?? '');
 
-  PasswordStrength strength = PasswordStrength(length: 16, uppercase: true, lowercase: true, digits: true, symbols: true);
+  PasswordGenOptions gen = PasswordGenOptions(length: 8);
 
   @override
   void dispose() {
@@ -324,7 +420,7 @@ class _AccountEditorDialogState extends State<_AccountEditorDialog> {
 
   void _gen() {
     setState(() {
-      password.text = generatePassword(strength);
+      password.text = generatePassword(gen);
     });
   }
 
@@ -338,29 +434,76 @@ class _AccountEditorDialogState extends State<_AccountEditorDialog> {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              TextField(controller: title, decoration: const InputDecoration(labelText: '网址/APP名')),
+              TextField(controller: title, decoration: const InputDecoration(labelText: '网址/APP名', border: OutlineInputBorder())),
               const SizedBox(height: 8),
-              TextField(controller: username, decoration: const InputDecoration(labelText: '账号')),
+              TextField(controller: username, decoration: const InputDecoration(labelText: '账号', border: OutlineInputBorder())),
               const SizedBox(height: 8),
-              TextField(controller: password, decoration: const InputDecoration(labelText: '密码')),
+              ObscuringTextField(
+                controller: password,
+                decoration: const InputDecoration(labelText: '密码', border: OutlineInputBorder()),
+              ),
               const SizedBox(height: 8),
               Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Expanded(child: _strengthPicker()),
+                  Expanded(
+                    child: DropdownButtonFormField<int>(
+                      initialValue: gen.length,
+                      decoration: const InputDecoration(labelText: '长度', border: OutlineInputBorder()),
+                      items: const [
+                        DropdownMenuItem(value: 8, child: Text('8 位')),
+                        DropdownMenuItem(value: 12, child: Text('12 位')),
+                        DropdownMenuItem(value: 16, child: Text('16 位')),
+                        DropdownMenuItem(value: 24, child: Text('24 位')),
+                      ],
+                      onChanged: (v) {
+                        if (v == null) return;
+                        setState(() => gen.length = v);
+                      },
+                    ),
+                  ),
                   const SizedBox(width: 8),
                   FilledButton.icon(onPressed: _gen, icon: const Icon(Icons.password), label: const Text('生成')),
                 ],
               ),
+              CheckboxListTile(
+                value: gen.includeLetters,
+                onChanged: (v) => setState(() => gen.includeLetters = v ?? false),
+                title: const Text('包含字母（小写）'),
+                dense: true,
+                contentPadding: EdgeInsets.zero,
+              ),
+              CheckboxListTile(
+                value: gen.includeUppercase,
+                onChanged: (v) => setState(() => gen.includeUppercase = v ?? false),
+                title: const Text('包含大写'),
+                dense: true,
+                contentPadding: EdgeInsets.zero,
+              ),
+              CheckboxListTile(
+                value: gen.includeSpecial,
+                onChanged: (v) => setState(() => gen.includeSpecial = v ?? false),
+                title: const Text('包含特殊字符'),
+                dense: true,
+                contentPadding: EdgeInsets.zero,
+              ),
+              CheckboxListTile(
+                value: gen.replaceAmbiguous,
+                onChanged: (v) => setState(() => gen.replaceAmbiguous = v ?? false),
+                title: const Text('替换易混淆字符'),
+                dense: true,
+                contentPadding: EdgeInsets.zero,
+              ),
               const SizedBox(height: 8),
-              TextField(controller: phone, decoration: const InputDecoration(labelText: '关联手机')),
+              TextField(controller: phone, decoration: const InputDecoration(labelText: '关联手机', border: OutlineInputBorder())),
               const SizedBox(height: 8),
-              TextField(controller: email, decoration: const InputDecoration(labelText: '关联邮箱')),
+              TextField(controller: email, decoration: const InputDecoration(labelText: '关联邮箱', border: OutlineInputBorder())),
               const SizedBox(height: 8),
-              TextField(controller: tags, decoration: const InputDecoration(labelText: '标签（逗号分隔）')),
+              TextField(controller: tags, decoration: const InputDecoration(labelText: '标签（逗号分隔）', border: OutlineInputBorder())),
               const SizedBox(height: 8),
               TextField(
                 controller: remark,
-                decoration: const InputDecoration(labelText: '备注'),
+                decoration: const InputDecoration(labelText: '备注', border: OutlineInputBorder()),
                 maxLines: 3,
               ),
             ],
@@ -394,24 +537,4 @@ class _AccountEditorDialogState extends State<_AccountEditorDialog> {
       ],
     );
   }
-
-  Widget _strengthPicker() {
-    return DropdownButtonFormField<int>(
-      // ignore: deprecated_member_use
-      value: strength.length,
-      decoration: const InputDecoration(labelText: '强度', border: OutlineInputBorder()),
-      items: const [
-        DropdownMenuItem(value: 12, child: Text('12 位（常规）')),
-        DropdownMenuItem(value: 16, child: Text('16 位（推荐）')),
-        DropdownMenuItem(value: 24, child: Text('24 位（高强度）')),
-      ],
-      onChanged: (v) {
-        if (v == null) return;
-        setState(() {
-          strength = PasswordStrength(length: v, uppercase: true, lowercase: true, digits: true, symbols: true);
-        });
-      },
-    );
-  }
 }
-

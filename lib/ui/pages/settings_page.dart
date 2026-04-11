@@ -10,6 +10,7 @@ import '../../core/record_merge_conflict.dart';
 import '../../core/s3/s3_sync_lock.dart';
 import '../../core/s3/s3_sync_service.dart';
 import '../widgets/merge_conflict_dialog.dart';
+import '../widgets/obscuring_text_field.dart';
 
 class SettingsPage extends StatefulWidget {
   const SettingsPage({super.key, required this.state});
@@ -145,8 +146,10 @@ class _SettingsPageState extends State<SettingsPage> {
             },
           ),
           ListTile(
-            title: const Text('修改 PIN'),
-            subtitle: const Text('会对可解密数据重加密'),
+            title: const Text('切换到新 PIN（新账户）'),
+            subtitle: const Text(
+              '将当前可解密数据复制到新 PIN 专属库。若该 PIN 在本机尚无库文件，会同时复制当前 S3 与其他本机设置；若该 PIN 曾在本机使用过，则保留其原有设置。旧 PIN 的本机库与配置将删除。',
+            ),
             trailing: const Icon(Icons.chevron_right),
             onTap: () async {
               final newPin = await showDialog<String>(
@@ -154,16 +157,16 @@ class _SettingsPageState extends State<SettingsPage> {
                 builder: (_) => const _PinDialog(title: '输入新 PIN'),
               );
               if (newPin == null) return;
-              await widget.state.changePin(newPin);
+              await widget.state.migrateToNewPin(newPin);
               if (!context.mounted) return;
-              ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('PIN 已更新')));
+              ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('已切换到新 PIN')));
             },
           ),
           const SizedBox(height: 12),
           _sectionTitle('数据库'),
           ListTile(
             title: const Text('导出数据库'),
-            subtitle: const Text('生成可迁移库：用固定盐重加密后保存（跨设备需同一 PIN；本机 SharedPreferences 盐不变）'),
+            subtitle: const Text('生成可迁移库：固定盐重加密（跨设备需同一 PIN；与本机库用户一致）'),
             trailing: const Icon(Icons.save_alt),
             onTap: () => _exportDatabase(context),
           ),
@@ -179,7 +182,7 @@ class _SettingsPageState extends State<SettingsPage> {
             padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
             child: Text(
               'Endpoint 为服务根（不要把 Bucket 写进域名）。'
-              '会请求「{Prefix}/manifest.v1.json」与「{Prefix}/records/<guid>.bin」。'
+              '对象键为「所选文件夹/用户子目录/manifest.v1.json」等；用户子目录由应用根据 PIN 自动生成，无需填写。'
               '「路径寻址」关闭时改为 https://{Bucket}.{Endpoint主机}/对象键（虚拟主机），数据胶囊等常见。'
               'Region 留空时按 us-east-1 参与 SigV4（避免空 region 段导致部分兼容网关 401）；连接 AWS 真 S3 时请填写实际区域。',
               style: Theme.of(context).textTheme.bodySmall,
@@ -191,15 +194,6 @@ class _SettingsPageState extends State<SettingsPage> {
             subtitle: const Text('关闭后使用虚拟主机风格；数据胶囊等遇 HTTP 401 请先点「测试连接」或尝试关闭此项'),
             onChanged: (v) async {
               await s.setS3UsePathStyle(v);
-              if (mounted) setState(() {});
-            },
-          ),
-          SwitchListTile(
-            value: s.s3AutoSync,
-            title: const Text('自动同步'),
-            subtitle: const Text('软件启动且已解锁、以及窗口回到前台时自动同步；两次自动同步至少间隔 1 分钟；后台或非前台不触发。手动同步不受间隔限制'),
-            onChanged: (v) async {
-              await s.setS3AutoSync(v);
               if (mounted) setState(() {});
             },
           ),
@@ -218,10 +212,21 @@ class _SettingsPageState extends State<SettingsPage> {
             value: s.s3Bucket,
             onSave: s.setS3Bucket,
           ),
-          _textConfigTile(
-            title: 'Prefix（对象前缀）',
-            value: s.s3Prefix,
-            onSave: s.setS3Prefix,
+          ListTile(
+            title: const Text('对象根文件夹'),
+            subtitle: Text(
+              s.s3FolderBase.isEmpty ? '未设置' : '当前：${s.s3FolderBase}（应用会自动追加用户子目录）',
+            ),
+            trailing: const Icon(Icons.edit),
+            onTap: () async {
+              final v = await showDialog<String>(
+                context: context,
+                builder: (_) => _TextDialog(title: '对象根文件夹（仅一段路径，如 accounts_manager）', initial: s.s3FolderBase),
+              );
+              if (v == null) return;
+              await s.setS3FolderBase(v);
+              if (mounted) setState(() {});
+            },
           ),
           ListTile(
             title: const Text('AccessKey / SecretKey'),
@@ -341,9 +346,9 @@ class _SettingsPageState extends State<SettingsPage> {
           '从「可迁移库」合并记录到本机：相同 GUID 且内容一致（忽略更新时间）会自动跳过。\n'
           '内容不一致时会逐项对比并询问处理方式，也可选择对剩余冲突一键处理。\n\n'
           '文件须为本应用「导出数据库」生成。\n'
-          '导入前会尝试将当前 accounts_manager.db 复制为 .preimport 时间戳备份。\n'
-          '导入后会立即锁定，请用同一 PIN 重新解锁。\n\n'
-          '本机 SharedPreferences 中的随机盐不会被修改。',
+          '导入前会尝试将当前用户库文件复制为 .preimport 时间戳备份。\n'
+          '导入过程中会暂时锁定，完成后自动用本次输入的 PIN 解锁。\n\n'
+          '可迁移库与当前用户 PIN 需匹配。',
         ),
         actions: [
           TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('取消')),
@@ -384,7 +389,7 @@ class _SettingsPageState extends State<SettingsPage> {
         ),
       );
       if (!context.mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('已导入，请重新输入 PIN')));
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('导入完成')));
     } catch (e) {
       if (!context.mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('导入失败：$e')));
@@ -442,7 +447,7 @@ class _PinDialogState extends State<_PinDialog> {
   Widget build(BuildContext context) {
     return AlertDialog(
       title: Text(widget.title),
-      content: TextField(controller: ctrl, obscureText: true, decoration: const InputDecoration(labelText: 'PIN', border: OutlineInputBorder())),
+      content: ObscuringTextField(controller: ctrl, decoration: const InputDecoration(labelText: 'PIN', border: OutlineInputBorder())),
       actions: [
         TextButton(onPressed: () => Navigator.pop(context), child: const Text('取消')),
         FilledButton(onPressed: () => Navigator.pop(context, ctrl.text), child: const Text('确定')),
@@ -495,6 +500,18 @@ class _S3KeysDialogState extends State<_S3KeysDialog> {
   bool _busy = false;
 
   @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    access.text = await widget.state.settings.getS3AccessKey();
+    secret.text = await widget.state.settings.getS3SecretKey();
+    if (mounted) setState(() {});
+  }
+
+  @override
   void dispose() {
     access.dispose();
     secret.dispose();
@@ -510,9 +527,9 @@ class _S3KeysDialogState extends State<_S3KeysDialog> {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            TextField(controller: access, decoration: const InputDecoration(labelText: 'AccessKey', border: OutlineInputBorder())),
+            ObscuringTextField(controller: access, decoration: const InputDecoration(labelText: 'AccessKey', border: OutlineInputBorder())),
             const SizedBox(height: 8),
-            TextField(controller: secret, decoration: const InputDecoration(labelText: 'SecretKey', border: OutlineInputBorder()), obscureText: true),
+            ObscuringTextField(controller: secret, decoration: const InputDecoration(labelText: 'SecretKey', border: OutlineInputBorder())),
             const SizedBox(height: 8),
             if (_busy) const LinearProgressIndicator(),
           ],

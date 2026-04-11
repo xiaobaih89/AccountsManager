@@ -1,23 +1,42 @@
+import 'dart:io';
+
 import 'package:flutter/foundation.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'core/crypto_service.dart';
 import 'core/db_service.dart';
 import 'core/portable_database.dart';
 import 'core/record_merge_conflict.dart';
+import 'core/record_merge_storage.dart';
+import 'core/record_row_aad.dart';
 import 'core/security_service.dart';
 import 'core/settings_service.dart';
+import 'core/s3/s3_sync_service.dart';
+import 'core/user_identity.dart';
 import 'core/vault_repository.dart';
 
 class AppState extends ChangeNotifier {
-  AppState({
-    required this.settings,
-    required this.db,
-    required this.vault,
-  });
+  AppState._(this._prefs, this._secure);
 
-  final SettingsService settings;
-  final DbService db;
-  final VaultRepository vault;
+  final SharedPreferences _prefs;
+  final FlutterSecureStorage _secure;
+
+  String? _userId;
+  SettingsService? _settings;
+  DbService? _db;
+  VaultRepository? _vault;
+
+  /// 与云端明文不一致、待用户处理的 GUID（账号/笔记）。
+  final Set<String> cloudConflictGuids = <String>{};
+
+  SettingsService get settings => _settings ?? (throw StateError('未登录'));
+  DbService get db => _db ?? (throw StateError('未登录'));
+  VaultRepository get vault => _vault ?? (throw StateError('未登录'));
+
+  String? get userId => _userId;
 
   bool _isReady = false;
   bool get isReady => _isReady;
@@ -26,34 +45,144 @@ class AppState extends ChangeNotifier {
   bool get isUnlocked => _isUnlocked;
 
   static Future<AppState> bootstrap() async {
-    final settings = await SettingsService.load();
-    final db = DbService();
-    await db.open();
-
-    final salt = settings.getOrCreateSalt();
-    final crypto = CryptoService(salt: salt);
-    final vault = VaultRepository(db: db, crypto: crypto);
-
-    final state = AppState(settings: settings, db: db, vault: vault);
-    await SecurityService.applyScreenshotProtection(settings.blockScreenshot);
+    final prefs = await SharedPreferences.getInstance();
+    const secure = FlutterSecureStorage();
+    final state = AppState._(prefs, secure);
     state._isReady = true;
     return state;
   }
 
+  Future<String> _databasePathForUser(String uid) async {
+    final dir = await getApplicationSupportDirectory();
+    return p.join(dir.path, 'accounts_$uid.db');
+  }
+
+  Future<void> _disposeFullSession() async {
+    await _vault?.lock();
+    _db?.close();
+    _userId = null;
+    _settings = null;
+    _db = null;
+    _vault = null;
+    cloudConflictGuids.clear();
+    _isUnlocked = false;
+  }
+
+  Future<bool> get isS3Configured async {
+    if (_settings == null) return false;
+    final s = _settings!;
+    if (s.s3Endpoint.isEmpty || s.s3Bucket.isEmpty) return false;
+    final ak = await s.getS3AccessKey();
+    final sk = await s.getS3SecretKey();
+    return ak.isNotEmpty && sk.isNotEmpty;
+  }
+
+  /// 输入 PIN：同一用户则仅解锁保险库；否则关闭旧会话并以新用户打开库文件。
   Future<void> unlock(String pin) async {
+    final uid = userIdFromPin(pin);
+    if (_db != null && _settings != null && _vault != null) {
+      if (_userId == uid) {
+        await _vault!.unlockWithPin(pin);
+        _isUnlocked = true;
+        await SecurityService.applyScreenshotProtection(_settings!.blockScreenshot);
+        notifyListeners();
+        return;
+      }
+      await _disposeFullSession();
+    }
+
+    final settings = await SettingsService.loadForUser(_prefs, _secure, uid);
+    if (!settings.hasUserS3FolderBaseKey) {
+      await settings.setS3FolderBase('accounts_manager');
+    }
+
+    final userDbPath = await _databasePathForUser(uid);
+    final db = DbService(databaseFilePathOverride: userDbPath);
+    await db.open();
+    final crypto = CryptoService(salt: SettingsService.fixedLocalSalt);
+    final vault = VaultRepository(db: db, crypto: crypto);
     await vault.unlockWithPin(pin);
+
+    _userId = uid;
+    _settings = settings;
+    _db = db;
+    _vault = vault;
+    cloudConflictGuids.clear();
     _isUnlocked = true;
+    await SecurityService.applyScreenshotProtection(settings.blockScreenshot);
     notifyListeners();
   }
 
   Future<void> lock() async {
-    await vault.lock();
+    await _vault?.lock();
     _isUnlocked = false;
     notifyListeners();
   }
 
-  Future<void> changePin(String newPin) async {
-    await vault.changePin(newPin);
+  Future<void> migrateToNewPin(String newPin) async {
+    final oldVault = vault;
+    final oldDb = db;
+    final oldUserId = _userId ?? (throw StateError('未登录'));
+    final newUserId = userIdFromPin(newPin);
+    if (newUserId == oldUserId) return;
+
+    final plains = <Map<String, Object?>>[];
+    for (final row in oldDb.listAllRows()) {
+      final aad = recordRowAad(row.guid, row.type, row.updatedAt);
+      try {
+        final m = await oldVault.crypto.decryptJson(
+          key: oldVault.syncKey,
+          nonce: row.nonce,
+          ciphertext: row.ciphertext,
+          aad: aad,
+        );
+        plains.add(m);
+      } catch (_) {}
+    }
+
+    await oldVault.lock();
+    oldDb.close();
+
+    final newDbPath = await _databasePathForUser(newUserId);
+    final newUserAccountIsNewOnDevice = !File(newDbPath).existsSync();
+
+    final newSettings = await SettingsService.loadForUser(_prefs, _secure, newUserId);
+    if (newUserAccountIsNewOnDevice) {
+      await newSettings.copySettingsFromUser(oldUserId);
+    } else if (!newSettings.hasUserS3FolderBaseKey) {
+      await newSettings.setS3FolderBase('accounts_manager');
+    }
+
+    final newPath = await _databasePathForUser(newUserId);
+    final newDb = DbService(databaseFilePathOverride: newPath);
+    await newDb.open();
+    final newCrypto = CryptoService(salt: SettingsService.fixedLocalSalt);
+    final newVault = VaultRepository(db: newDb, crypto: newCrypto);
+    await newVault.unlockWithPin(newPin);
+
+    for (final jsonMap in plains) {
+      await upsertPlainJsonRow(
+        db: newDb,
+        crypto: newCrypto,
+        key: newVault.syncKey,
+        jsonMap: jsonMap,
+      );
+    }
+    await newVault.reloadFromDb();
+
+    try {
+      await File(await _databasePathForUser(oldUserId)).delete();
+    } catch (_) {}
+
+    await SettingsService.clearAllKeysForUser(_prefs, oldUserId);
+
+    _userId = newUserId;
+    _settings = newSettings;
+    _db = newDb;
+    _vault = newVault;
+    cloudConflictGuids.clear();
+    _isUnlocked = true;
+    await SecurityService.applyScreenshotProtection(newSettings.blockScreenshot);
     notifyListeners();
   }
 
@@ -62,7 +191,82 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// 导出可迁移库：用固定盐 `whosyourdaddy` + [pin] 重加密后写入目标路径（本机 SharedPreferences 盐不变）。
+  /// 仅下载云端并合并；返回的冲突 GUID 写入 [cloudConflictGuids]。
+  Future<void> runCloudDownloadOnly() async {
+    if (!await isS3Configured) return;
+    final svc = S3SyncService(
+      settings: settings,
+      db: db,
+      crypto: vault.crypto,
+      vault: vault,
+    );
+    final more = await svc.syncDownloadOnly();
+    cloudConflictGuids.addAll(more);
+    await reload();
+    notifyListeners();
+  }
+
+  /// 写入记录后尝试同步该条；失败则加入冲突集合。
+  Future<void> afterRecordSaved(String guid, {Map<String, Object?>? plainBefore}) async {
+    if (!await isS3Configured) return;
+    final svc = S3SyncService(
+      settings: settings,
+      db: db,
+      crypto: vault.crypto,
+      vault: vault,
+    );
+    final ok = await svc.syncSingleRecordAfterSave(guid, plainBefore: plainBefore);
+    if (!ok) {
+      cloudConflictGuids.add(guid);
+      notifyListeners();
+    } else {
+      if (cloudConflictGuids.remove(guid)) notifyListeners();
+    }
+  }
+
+  void removeConflictFlag(String guid) {
+    if (cloudConflictGuids.remove(guid)) notifyListeners();
+  }
+
+  Future<void> resolveConflictApplyLocal(String guid) async {
+    final svc = S3SyncService(
+      settings: settings,
+      db: db,
+      crypto: vault.crypto,
+      vault: vault,
+    );
+    await svc.forcePushRecord(guid);
+    cloudConflictGuids.remove(guid);
+    await reload();
+    notifyListeners();
+  }
+
+  Future<void> resolveConflictApplyRemote(String guid) async {
+    final svc = S3SyncService(
+      settings: settings,
+      db: db,
+      crypto: vault.crypto,
+      vault: vault,
+    );
+    await svc.forcePullRecord(guid);
+    cloudConflictGuids.remove(guid);
+    await reload();
+    notifyListeners();
+  }
+
+  Future<void> resolveConflictKeepBoth(String guid) async {
+    final svc = S3SyncService(
+      settings: settings,
+      db: db,
+      crypto: vault.crypto,
+      vault: vault,
+    );
+    await svc.keepBothFromRemote(guid);
+    cloudConflictGuids.remove(guid);
+    await reload();
+    notifyListeners();
+  }
+
   Future<void> exportPortableDatabase(String destinationPath, String pin) async {
     await PortableDatabase.exportToPath(
       mainDb: db,
@@ -76,13 +280,15 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// 导入可迁移库：用固定盐 + [pin] 解密后，按 GUID 合并写入（冲突由 [onConflict] 决定）；会锁定。
   Future<void> importPortableDatabase(
     String sourcePath,
     String pin, {
     required RecordMergeConflictResolver onConflict,
   }) async {
-    await lock();
+    await vault.lock();
+    _isUnlocked = false;
+    notifyListeners();
+
     await PortableDatabase.importFromPath(
       mainDb: db,
       localCrypto: vault.crypto,
@@ -90,13 +296,16 @@ class AppState extends ChangeNotifier {
       sourcePath: sourcePath,
       onConflict: onConflict,
     );
+
+    await vault.unlockWithPin(pin);
+    _isUnlocked = true;
+    await vault.reloadFromDb();
     notifyListeners();
   }
 
   @override
   void dispose() {
-    db.close();
+    _db?.close();
     super.dispose();
   }
 }
-

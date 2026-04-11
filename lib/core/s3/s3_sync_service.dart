@@ -16,15 +16,14 @@ import 's3_blob_store.dart';
 import 's3_client.dart';
 import 's3_sync_lock.dart';
 
-/// 与同步逻辑一致的清单对象键：`{Prefix}/manifest.v1.json`。
+/// 与同步逻辑一致的清单对象键：`{effectiveObjectPrefix}/manifest.v1.json`。
 String s3ManifestObjectKey(SettingsService settings) {
-  final prefix = settings.s3Prefix.trim().isEmpty ? 'accounts_manager' : settings.s3Prefix.trim();
-  return '$prefix/manifest.v1.json';
+  return '${settings.effectiveObjectPrefix}/manifest.v1.json';
 }
 
 /// 连接测试 ListObjectsV2 使用的 prefix（须以 `/` 结尾以便只列该目录下对象）。
 String s3ListProbePrefix(SettingsService settings) {
-  final p = settings.s3Prefix.trim().isEmpty ? 'accounts_manager' : settings.s3Prefix.trim();
+  final p = settings.effectiveObjectPrefix;
   return p.endsWith('/') ? p : '$p/';
 }
 
@@ -107,9 +106,344 @@ class S3SyncService {
   final CryptoService crypto;
   final VaultRepository vault;
 
-  String get _prefix => settings.s3Prefix.trim().isEmpty ? 'accounts_manager' : settings.s3Prefix.trim();
+  String get _prefix => settings.effectiveObjectPrefix;
   String get _manifestKey => s3ManifestObjectKey(settings);
   String recordObjectKey(String guid) => '$_prefix/records/$guid.bin';
+
+  /// 仅下载合并：不向云端上传；本地与云端明文不一致时记入 [conflictGuids] 且不覆盖本地。
+  Future<Set<String>> syncDownloadOnly() {
+    return _runExclusive(() => _syncDownloadOnce());
+  }
+
+  Future<Set<String>> _syncDownloadOnce() async {
+    late final S3BlobStore client;
+    if (blobStoreOverride != null) {
+      client = blobStoreOverride!;
+    } else {
+      final access = await settings.getS3AccessKey();
+      final secret = await settings.getS3SecretKey();
+      final endpoint = settings.s3Endpoint;
+      final bucket = settings.s3Bucket;
+      if (endpoint.isEmpty || bucket.isEmpty || access.isEmpty || secret.isEmpty) {
+        return {};
+      }
+      client = S3Client(
+        endpoint: endpoint,
+        region: settings.s3Region.trim(),
+        bucket: bucket,
+        accessKeyId: access,
+        secretAccessKey: secret,
+        usePathStyle: settings.s3UsePathStyle,
+      );
+    }
+
+    final holderId = const Uuid().v4();
+    final lockKey = '$_prefix/.accounts-manager-sync-lock.json';
+    final conflicts = <String>{};
+    await runWithS3SyncLease(
+      client: client,
+      lockObjectKey: lockKey,
+      holderId: holderId,
+      run: () async {
+        await _syncBodyDownloadOnly(client, conflicts);
+        await settings.setS3LastSyncSuccessEpochMs(DateTime.now().toUtc().millisecondsSinceEpoch);
+      },
+    );
+    return conflicts;
+  }
+
+  Future<void> _syncBodyDownloadOnly(S3BlobStore client, Set<String> conflicts) async {
+    final localRows = {for (final r in db.listAllRows()) r.guid: r};
+    final remoteManifestBytes = await client.getObject(_manifestKey);
+    final remoteManifest = remoteManifestBytes == null ? _Manifest.empty() : _Manifest.fromJsonBytes(remoteManifestBytes);
+
+    final allGuids = <String>{...localRows.keys, ...remoteManifest.items.keys};
+    final orderedGuids = allGuids.toList()..sort();
+
+    for (final guid in orderedGuids) {
+      final local = localRows[guid];
+      final remote = remoteManifest.items[guid];
+
+      if (local == null && remote != null) {
+        final bytes = await client.getObject(recordObjectKey(guid));
+        if (bytes == null) continue;
+        final row = _RowBytes.decode(bytes);
+        final remoteDb = DbRecordRow(
+          guid: guid,
+          type: row.type,
+          updatedAt: row.updatedAt,
+          deleted: row.deleted,
+          nonce: row.nonce,
+          ciphertext: row.ciphertext,
+        );
+        final stored = await _remoteRowToLocalRow(remoteDb);
+        db.upsertRow(
+          guid: stored.guid,
+          type: stored.type,
+          updatedAt: stored.updatedAt,
+          deleted: stored.deleted,
+          nonce: stored.nonce,
+          ciphertext: stored.ciphertext,
+        );
+        continue;
+      }
+
+      if (local != null && remote == null) {
+        continue;
+      }
+
+      if (local != null && remote != null) {
+        final remoteBytes = await client.getObject(recordObjectKey(guid));
+        if (remoteBytes == null) continue;
+        final decoded = _RowBytes.decode(remoteBytes);
+        final remoteRow = DbRecordRow(
+          guid: guid,
+          type: decoded.type,
+          updatedAt: decoded.updatedAt,
+          deleted: decoded.deleted,
+          nonce: decoded.nonce,
+          ciphertext: decoded.ciphertext,
+        );
+
+        final localPlain = await _tryDecryptLocal(local);
+        final remotePlain = await _tryDecryptWireOrLegacy(remoteRow);
+
+        if (localPlain != null &&
+            remotePlain != null &&
+            recordContentEqualsIgnoringUpdatedAt(localPlain, remotePlain)) {
+          continue;
+        }
+        if (localPlain != null && remotePlain != null) {
+          conflicts.add(guid);
+        }
+      }
+    }
+
+    await vault.reloadFromDb();
+  }
+
+  /// 保存条目后：拉取该 GUID 的云端对象，无冲突则上传最新；有冲突则返回 false（由上层标记感叹号）。
+  Future<bool> syncSingleRecordAfterSave(
+    String guid, {
+    Map<String, Object?>? plainBefore,
+  }) async {
+    late final S3BlobStore client;
+    if (blobStoreOverride != null) {
+      client = blobStoreOverride!;
+    } else {
+      final access = await settings.getS3AccessKey();
+      final secret = await settings.getS3SecretKey();
+      final endpoint = settings.s3Endpoint;
+      final bucket = settings.s3Bucket;
+      if (endpoint.isEmpty || bucket.isEmpty || access.isEmpty || secret.isEmpty) {
+        return true;
+      }
+      client = S3Client(
+        endpoint: endpoint,
+        region: settings.s3Region.trim(),
+        bucket: bucket,
+        accessKeyId: access,
+        secretAccessKey: secret,
+        usePathStyle: settings.s3UsePathStyle,
+      );
+    }
+
+    final holderId = const Uuid().v4();
+    final lockKey = '$_prefix/.accounts-manager-sync-lock.json';
+    var ok = true;
+    await runWithS3SyncLease(
+      client: client,
+      lockObjectKey: lockKey,
+      holderId: holderId,
+      run: () async {
+        ok = await _syncSingleRecordBody(client, guid, plainBefore);
+        if (ok) {
+          await settings.setS3LastSyncSuccessEpochMs(DateTime.now().toUtc().millisecondsSinceEpoch);
+        }
+      },
+    );
+    return ok;
+  }
+
+  Future<bool> _syncSingleRecordBody(
+    S3BlobStore client,
+    String guid,
+    Map<String, Object?>? plainBefore,
+  ) async {
+    final local = db.getRow(guid);
+    if (local == null) return true;
+
+    final localPlain = await _tryDecryptLocal(local);
+    if (localPlain == null) return true;
+
+    final remoteBytes = await client.getObject(recordObjectKey(guid));
+    if (remoteBytes == null) {
+      await client.putObject(recordObjectKey(guid), await _encodeWireUpload(local));
+      final newManifest = await _manifestFromLocalRowsWire(db.listAllRows());
+      await client.putObject(_manifestKey, newManifest.toJsonBytes(), contentType: 'application/json');
+      await vault.reloadFromDb();
+      return true;
+    }
+
+    final decoded = _RowBytes.decode(remoteBytes);
+    final remoteRow = DbRecordRow(
+      guid: guid,
+      type: decoded.type,
+      updatedAt: decoded.updatedAt,
+      deleted: decoded.deleted,
+      nonce: decoded.nonce,
+      ciphertext: decoded.ciphertext,
+    );
+    final remotePlain = await _tryDecryptWireOrLegacy(remoteRow);
+    if (remotePlain == null) return false;
+
+    final sameAsLocal = recordContentEqualsIgnoringUpdatedAt(remotePlain, localPlain);
+    if (sameAsLocal) {
+      return true;
+    }
+
+    final remoteMatchesOld =
+        plainBefore != null && recordContentEqualsIgnoringUpdatedAt(remotePlain, plainBefore);
+    if (remoteMatchesOld) {
+      await client.putObject(recordObjectKey(guid), await _encodeWireUpload(local));
+      final newManifest = await _manifestFromLocalRowsWire(db.listAllRows());
+      await client.putObject(_manifestKey, newManifest.toJsonBytes(), contentType: 'application/json');
+      await vault.reloadFromDb();
+      return true;
+    }
+
+    return false;
+  }
+
+  /// 冲突解决：用本地覆盖云端该条并更新清单。
+  Future<void> forcePushRecord(String guid) async {
+    await _runExclusive(() => _forcePushOnce(guid));
+  }
+
+  Future<void> _forcePushOnce(String guid) async {
+    final client = await _requireClient();
+    final holderId = const Uuid().v4();
+    final lockKey = '$_prefix/.accounts-manager-sync-lock.json';
+    await runWithS3SyncLease(
+      client: client,
+      lockObjectKey: lockKey,
+      holderId: holderId,
+      run: () async {
+        final local = db.getRow(guid);
+        if (local == null) return;
+        await client.putObject(recordObjectKey(guid), await _encodeWireUpload(local));
+        final newManifest = await _manifestFromLocalRowsWire(db.listAllRows());
+        await client.putObject(_manifestKey, newManifest.toJsonBytes(), contentType: 'application/json');
+        await vault.reloadFromDb();
+        await settings.setS3LastSyncSuccessEpochMs(DateTime.now().toUtc().millisecondsSinceEpoch);
+      },
+    );
+  }
+
+  /// 冲突解决：用云端覆盖本地该条。
+  Future<void> forcePullRecord(String guid) async {
+    await _runExclusive(() => _forcePullOnce(guid));
+  }
+
+  Future<void> _forcePullOnce(String guid) async {
+    final client = await _requireClient();
+    final holderId = const Uuid().v4();
+    final lockKey = '$_prefix/.accounts-manager-sync-lock.json';
+    await runWithS3SyncLease(
+      client: client,
+      lockObjectKey: lockKey,
+      holderId: holderId,
+      run: () async {
+        final remoteBytes = await client.getObject(recordObjectKey(guid));
+        if (remoteBytes == null) return;
+        final decoded = _RowBytes.decode(remoteBytes);
+        final remoteRow = DbRecordRow(
+          guid: guid,
+          type: decoded.type,
+          updatedAt: decoded.updatedAt,
+          deleted: decoded.deleted,
+          nonce: decoded.nonce,
+          ciphertext: decoded.ciphertext,
+        );
+        final stored = await _remoteRowToLocalRow(remoteRow);
+        db.upsertRow(
+          guid: stored.guid,
+          type: stored.type,
+          updatedAt: stored.updatedAt,
+          deleted: stored.deleted,
+          nonce: stored.nonce,
+          ciphertext: stored.ciphertext,
+        );
+        await vault.reloadFromDb();
+        await settings.setS3LastSyncSuccessEpochMs(DateTime.now().toUtc().millisecondsSinceEpoch);
+      },
+    );
+  }
+
+  /// 冲突解决：保留云端副本为新 GUID，并上传清单。
+  Future<void> keepBothFromRemote(String guid) async {
+    await _runExclusive(() => _keepBothOnce(guid));
+  }
+
+  Future<void> _keepBothOnce(String guid) async {
+    final client = await _requireClient();
+    final holderId = const Uuid().v4();
+    final lockKey = '$_prefix/.accounts-manager-sync-lock.json';
+    final uuidGen = const Uuid();
+    await runWithS3SyncLease(
+      client: client,
+      lockObjectKey: lockKey,
+      holderId: holderId,
+      run: () async {
+        final remoteBytes = await client.getObject(recordObjectKey(guid));
+        if (remoteBytes == null) return;
+        final decoded = _RowBytes.decode(remoteBytes);
+        final remoteRow = DbRecordRow(
+          guid: guid,
+          type: decoded.type,
+          updatedAt: decoded.updatedAt,
+          deleted: decoded.deleted,
+          nonce: decoded.nonce,
+          ciphertext: decoded.ciphertext,
+        );
+        final remotePlain = await _tryDecryptWireOrLegacy(remoteRow);
+        if (remotePlain == null) {
+          throw StateError('无法解密云端记录');
+        }
+        final copy = Map<String, Object?>.from(remotePlain);
+        copy['guid'] = uuidGen.v4();
+        copy['updatedAt'] = DateTime.now().toUtc().millisecondsSinceEpoch;
+        await upsertPlainJsonRow(db: db, crypto: crypto, key: vault.syncKey, jsonMap: copy);
+        final newGuid = copy['guid'] as String;
+        final inserted = db.getRow(newGuid);
+        if (inserted == null) throw StateError('写入失败：$newGuid');
+        await client.putObject(recordObjectKey(inserted.guid), await _encodeWireUpload(inserted));
+        final newManifest = await _manifestFromLocalRowsWire(db.listAllRows());
+        await client.putObject(_manifestKey, newManifest.toJsonBytes(), contentType: 'application/json');
+        await vault.reloadFromDb();
+        await settings.setS3LastSyncSuccessEpochMs(DateTime.now().toUtc().millisecondsSinceEpoch);
+      },
+    );
+  }
+
+  Future<S3BlobStore> _requireClient() async {
+    if (blobStoreOverride != null) return blobStoreOverride!;
+    final access = await settings.getS3AccessKey();
+    final secret = await settings.getS3SecretKey();
+    final endpoint = settings.s3Endpoint;
+    final bucket = settings.s3Bucket;
+    if (endpoint.isEmpty || bucket.isEmpty || access.isEmpty || secret.isEmpty) {
+      throw StateError('S3 配置不完整');
+    }
+    return S3Client(
+      endpoint: endpoint,
+      region: settings.s3Region.trim(),
+      bucket: bucket,
+      accessKeyId: access,
+      secretAccessKey: secret,
+      usePathStyle: settings.s3UsePathStyle,
+    );
+  }
 
   /// 校验 Endpoint/密钥/Region 与 **ListObjectsV2**（不要求清单文件已存在）；不读写本地库、不弹冲突窗。
   /// 路径寻址返回 401/403 时，若 Endpoint 非 IP，会自动再测虚拟主机风格并写入报告。

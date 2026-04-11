@@ -46,48 +46,6 @@ class VaultRepository {
     notes = [];
   }
 
-  Future<void> changePin(String newPin) async {
-    final oldKey = _requireKey();
-    final newKey = await crypto.deriveKeyFromPin(newPin);
-
-    // Re-encrypt all decryptable records using new key.
-    for (final row in db.listAllRows()) {
-      final aad = recordRowAad(row.guid, row.type, row.updatedAt);
-      try {
-        final jsonMap = await crypto.decryptJson(
-          key: oldKey,
-          nonce: row.nonce,
-          ciphertext: row.ciphertext,
-          aad: aad,
-        );
-
-        final nonce = crypto.newNonce();
-        final newBlob = await crypto.encryptJson(
-          key: newKey,
-          jsonMap: jsonMap,
-          nonce: nonce,
-          aad: aad,
-        );
-
-        db.upsertRow(
-          guid: row.guid,
-          type: row.type,
-          updatedAt: row.updatedAt,
-          deleted: row.deleted,
-          nonce: newBlob.nonce,
-          ciphertext: newBlob.ciphertext,
-        );
-      } catch (_) {
-        // Skip records not decryptable with old key (wrong pin earlier).
-        continue;
-      }
-    }
-
-    _key = newKey;
-    _wireKey = await CryptoService(salt: PortableDatabase.exportSalt).deriveKeyFromPin(newPin);
-    await reloadFromDb();
-  }
-
   Future<void> reloadFromDb() async {
     final key = _key;
     accounts = [];

@@ -1,6 +1,5 @@
 import 'dart:convert';
 import 'dart:io';
-import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:accounts_manager/core/crypto_service.dart';
@@ -10,6 +9,7 @@ import 'package:accounts_manager/core/record_merge_conflict.dart';
 import 'package:accounts_manager/core/settings_service.dart';
 import 'package:accounts_manager/core/s3/s3_sync_lock.dart';
 import 'package:accounts_manager/core/s3/s3_sync_service.dart';
+import 'package:accounts_manager/core/user_identity.dart';
 import 'package:accounts_manager/core/vault_repository.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -23,17 +23,13 @@ import 'support/memory_s3_blob_store.dart';
 Future<RecordMergeDecision> _alwaysOverwrite(RecordMergeConflict _) async =>
     RecordMergeDecision.overwrite;
 
-Uint8List _randomSalt16() {
-  final rnd = Random.secure();
-  final b = Uint8List(16);
-  for (var i = 0; i < b.length; i++) {
-    b[i] = rnd.nextInt(256);
-  }
-  return b;
-}
-
-void _setSaltB64(SharedPreferences prefs, Uint8List salt) {
-  prefs.setString('crypto.salt.b64', base64Encode(salt));
+Future<({SettingsService settings, SharedPreferences prefs})> _testSettings(String pin) async {
+  SharedPreferences.setMockInitialValues({});
+  final prefs = await SharedPreferences.getInstance();
+  const secure = FlutterSecureStorage();
+  final uid = userIdFromPin(pin);
+  final settings = await SettingsService.loadForUser(prefs, secure, uid);
+  return (settings: settings, prefs: prefs);
 }
 
 void main() {
@@ -43,7 +39,6 @@ void main() {
   late MemoryS3BlobStore sharedBlob;
 
   setUp(() async {
-    SharedPreferences.setMockInitialValues({});
     tempRoot = Directory.systemTemp.createTempSync('am_sync_portable_test');
     PathProviderPlatform.instance = FakePathProvider(tempRoot.path);
     sharedBlob = MemoryS3BlobStore();
@@ -57,17 +52,15 @@ void main() {
     } catch (_) {/* ignore */}
   });
 
-  test('可迁移库：export 后换本机盐再 import，明文一致', () async {
-    final prefs = await SharedPreferences.getInstance();
-    const secure = FlutterSecureStorage();
-    final settings = SettingsService(prefs, secure);
-    _setSaltB64(prefs, _randomSalt16());
+  test('可迁移库：export 再 import，明文一致', () async {
+    final t = await _testSettings('123456');
+    final settings = t.settings;
 
     final db1 = DbService(
       databaseFilePathOverride: p.join(tempRoot.path, 'main_a.db'),
     );
     await db1.open();
-    final crypto1 = CryptoService(salt: settings.getOrCreateSalt());
+    final crypto1 = CryptoService(salt: settings.localPbkdf2Salt);
     final vault1 = VaultRepository(db: db1, crypto: crypto1);
     await vault1.unlockWithPin('123456');
     await vault1.createAccount(title: '导出标题', username: 'u1', password: 'p1');
@@ -81,12 +74,11 @@ void main() {
     );
     db1.close();
 
-    _setSaltB64(prefs, _randomSalt16());
     final db2 = DbService(
       databaseFilePathOverride: p.join(tempRoot.path, 'main_b.db'),
     );
     await db2.open();
-    final crypto2 = CryptoService(salt: settings.getOrCreateSalt());
+    final crypto2 = CryptoService(salt: settings.localPbkdf2Salt);
     final vault2 = VaultRepository(db: db2, crypto: crypto2);
     await vault2.unlockWithPin('123456');
 
@@ -106,15 +98,13 @@ void main() {
   });
 
   test('双「设备」共享内存桶：A 推送后 B 拉取，账号明文一致', () async {
-    final prefs = await SharedPreferences.getInstance();
-    const secure = FlutterSecureStorage();
-    final settings = SettingsService(prefs, secure);
-    await settings.setS3Prefix('accounts_manager');
+    final t = await _testSettings('9999');
+    final settings = t.settings;
+    await settings.setS3FolderBase('accounts_manager');
 
-    _setSaltB64(prefs, _randomSalt16());
     final dbA = DbService(databaseFilePathOverride: p.join(tempRoot.path, 'dev_a.db'));
     await dbA.open();
-    final cryptoA = CryptoService(salt: settings.getOrCreateSalt());
+    final cryptoA = CryptoService(salt: settings.localPbkdf2Salt);
     final vaultA = VaultRepository(db: dbA, crypto: cryptoA);
     await vaultA.unlockWithPin('9999');
     await vaultA.createAccount(title: '云端一条', username: 'sync_u', password: 'sync_p');
@@ -130,10 +120,9 @@ void main() {
 
     dbA.close();
 
-    _setSaltB64(prefs, _randomSalt16());
     final dbB = DbService(databaseFilePathOverride: p.join(tempRoot.path, 'dev_b.db'));
     await dbB.open();
-    final cryptoB = CryptoService(salt: settings.getOrCreateSalt());
+    final cryptoB = CryptoService(salt: settings.localPbkdf2Salt);
     final vaultB = VaultRepository(db: dbB, crypto: cryptoB);
     await vaultB.unlockWithPin('9999');
 
@@ -154,12 +143,11 @@ void main() {
   });
 
   test('S3 租约未过期且非本持有者时 sync 抛出 S3SyncLeaseHeldException', () async {
-    final prefs = await SharedPreferences.getInstance();
-    const secure = FlutterSecureStorage();
-    final settings = SettingsService(prefs, secure);
-    await settings.setS3Prefix('accounts_manager');
+    final t = await _testSettings('1111');
+    final settings = t.settings;
+    await settings.setS3FolderBase('accounts_manager');
 
-    final lockKey = 'accounts_manager/.accounts-manager-sync-lock.json';
+    final lockKey = '${settings.effectiveObjectPrefix}/.accounts-manager-sync-lock.json';
     final now = DateTime.now().toUtc().millisecondsSinceEpoch;
     await sharedBlob.putObject(
       lockKey,
@@ -169,10 +157,9 @@ void main() {
       contentType: 'application/json',
     );
 
-    _setSaltB64(prefs, _randomSalt16());
     final db = DbService(databaseFilePathOverride: p.join(tempRoot.path, 'lease.db'));
     await db.open();
-    final crypto = CryptoService(salt: settings.getOrCreateSalt());
+    final crypto = CryptoService(salt: settings.localPbkdf2Salt);
     final vault = VaultRepository(db: db, crypto: crypto);
     await vault.unlockWithPin('1111');
 
@@ -192,15 +179,13 @@ void main() {
   });
 
   test('同一进程内多次 sync 经静态队列串行，Future.wait 仍全部成功', () async {
-    final prefs = await SharedPreferences.getInstance();
-    const secure = FlutterSecureStorage();
-    final settings = SettingsService(prefs, secure);
-    await settings.setS3Prefix('accounts_manager');
+    final t = await _testSettings('7777');
+    final settings = t.settings;
+    await settings.setS3FolderBase('accounts_manager');
 
-    _setSaltB64(prefs, _randomSalt16());
     final dbA = DbService(databaseFilePathOverride: p.join(tempRoot.path, 'par_a.db'));
     await dbA.open();
-    final cryptoA = CryptoService(salt: settings.getOrCreateSalt());
+    final cryptoA = CryptoService(salt: settings.localPbkdf2Salt);
     final vaultA = VaultRepository(db: dbA, crypto: cryptoA);
     await vaultA.unlockWithPin('7777');
     await vaultA.createAccount(title: '队列-A', username: 'a', password: 'a');
@@ -213,10 +198,9 @@ void main() {
       blobStoreOverride: sharedBlob,
     );
 
-    _setSaltB64(prefs, _randomSalt16());
     final dbB = DbService(databaseFilePathOverride: p.join(tempRoot.path, 'par_b.db'));
     await dbB.open();
-    final cryptoB = CryptoService(salt: settings.getOrCreateSalt());
+    final cryptoB = CryptoService(salt: settings.localPbkdf2Salt);
     final vaultB = VaultRepository(db: dbB, crypto: cryptoB);
     await vaultB.unlockWithPin('7777');
 
