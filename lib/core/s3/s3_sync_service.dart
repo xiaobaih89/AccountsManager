@@ -1,0 +1,640 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:uuid/uuid.dart';
+
+import '../crypto_service.dart';
+import '../db_service.dart';
+import '../record_merge_conflict.dart';
+import '../portable_database.dart';
+import '../record_merge_storage.dart';
+import '../record_row_aad.dart';
+import '../settings_service.dart';
+import '../vault_repository.dart';
+import 's3_blob_store.dart';
+import 's3_client.dart';
+import 's3_sync_lock.dart';
+
+/// 与同步逻辑一致的清单对象键：`{Prefix}/manifest.v1.json`。
+String s3ManifestObjectKey(SettingsService settings) {
+  final prefix = settings.s3Prefix.trim().isEmpty ? 'accounts_manager' : settings.s3Prefix.trim();
+  return '$prefix/manifest.v1.json';
+}
+
+/// 连接测试 ListObjectsV2 使用的 prefix（须以 `/` 结尾以便只列该目录下对象）。
+String s3ListProbePrefix(SettingsService settings) {
+  final p = settings.s3Prefix.trim().isEmpty ? 'accounts_manager' : settings.s3Prefix.trim();
+  return p.endsWith('/') ? p : '$p/';
+}
+
+/// ListObjectsV2 探测：仅 2xx 视为成功（404 多为桶不存在，不应与「无清单」混淆）。
+bool _s3ProbeListSuccess(S3SignedGetResult r) {
+  if (r.hadTransportError) return false;
+  return r.statusCode >= 200 && r.statusCode < 300;
+}
+
+void _s3ProbeAppendBlock(StringBuffer buf, String title, S3SignedGetResult r) {
+  buf.writeln('\n--- $title ---');
+  buf.writeln('请求 URL: ${r.requestUri}');
+  if (r.hadTransportError) {
+    buf.writeln('传输/TLS/解析异常: ${r.throwable}');
+    buf.writeln(r.stackTrace ?? '');
+    return;
+  }
+  if (r.requestHeaders.isNotEmpty) {
+    buf.writeln('请求头(签名后快照；按名称排序):');
+    final keys = r.requestHeaders.keys.toList()
+      ..sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
+    for (final k in keys) {
+      buf.writeln('  $k: ${r.requestHeaders[k]}');
+    }
+  } else {
+    buf.writeln('请求头: (无快照)');
+  }
+  buf.writeln('HTTP: ${r.statusCode} ${r.reasonPhrase ?? ''}');
+  if (r.responseHeaders.isNotEmpty) {
+    buf.writeln('响应头:');
+    final keys = r.responseHeaders.keys.toList()..sort();
+    for (final k in keys) {
+      buf.writeln('  $k: ${r.responseHeaders[k]}');
+    }
+  }
+  buf.writeln('响应体:');
+  buf.writeln(r.responseBody.isEmpty ? '(空)' : r.responseBody);
+}
+
+/// [S3SyncService.probeS3Configuration] 的返回结果。
+class S3ConfigurationProbeResult {
+  const S3ConfigurationProbeResult({
+    required this.success,
+    required this.clipboardReport,
+    required this.shortMessage,
+  });
+
+  /// 是否视为配置可用（含清单 404）。
+  final bool success;
+
+  /// 完整诊断文本（失败时会复制到剪贴板；成功时内容较短，可不复制）。
+  final String clipboardReport;
+
+  /// 用于 SnackBar 的短句。
+  final String shortMessage;
+}
+
+class S3SyncService {
+  S3SyncService({
+    required this.settings,
+    required this.db,
+    required this.crypto,
+    required this.vault,
+    /// 非空时跳过真实 S3 与密钥校验，用于自动化测试（内存桶）。
+    this.blobStoreOverride,
+  });
+
+  /// 测试注入：与生产 [S3Client] 行为一致的对象存储。
+  final S3BlobStore? blobStoreOverride;
+
+  static final _syncSerial = _S3SyncSerialExecutor();
+
+  /// 与可迁移库、S3 对象一致的 PBKDF2 盐（`whosyourdaddy`）。
+  static final CryptoService _wireCrypto = CryptoService(salt: PortableDatabase.exportSalt);
+
+  static Future<T> _runExclusive<T>(Future<T> Function() fn) => _syncSerial.run(fn);
+
+  final SettingsService settings;
+  final DbService db;
+  final CryptoService crypto;
+  final VaultRepository vault;
+
+  String get _prefix => settings.s3Prefix.trim().isEmpty ? 'accounts_manager' : settings.s3Prefix.trim();
+  String get _manifestKey => s3ManifestObjectKey(settings);
+  String recordObjectKey(String guid) => '$_prefix/records/$guid.bin';
+
+  /// 校验 Endpoint/密钥/Region 与 **ListObjectsV2**（不要求清单文件已存在）；不读写本地库、不弹冲突窗。
+  /// 路径寻址返回 401/403 时，若 Endpoint 非 IP，会自动再测虚拟主机风格并写入报告。
+  static Future<S3ConfigurationProbeResult> probeS3Configuration(SettingsService settings) async {
+    final access = await settings.getS3AccessKey();
+    final secret = await settings.getS3SecretKey();
+    final endpointRaw = settings.s3Endpoint;
+    final regionRaw = settings.s3Region.trim();
+    final bucket = settings.s3Bucket.trim();
+    final listPrefix = s3ListProbePrefix(settings);
+    final pathStyleSetting = settings.s3UsePathStyle;
+
+    final buf = StringBuffer();
+    buf.writeln('=== AccountsManager S3 连接测试 ===');
+    buf.writeln('时间(UTC): ${DateTime.now().toUtc().toIso8601String()}');
+    buf.writeln('Endpoint(原始): $endpointRaw');
+    buf.writeln('Endpoint(规范化): ${normalizeS3Endpoint(endpointRaw)}');
+    buf.writeln('Region(设置): ${regionRaw.isEmpty ? "(留空)" : regionRaw}');
+    buf.writeln(
+      'Region(用于 SigV4): ${resolveS3SigningRegion(regionRaw)}（留空时按 $s3SigningRegionWhenUnset，避免 Credential 中出现空 region 段）',
+    );
+    buf.writeln('Bucket: $bucket');
+    buf.writeln('ListObjectsV2 prefix: $listPrefix');
+    buf.writeln('AccessKeyId: $access');
+    buf.writeln('SecretAccessKey: 已填写（${secret.isNotEmpty}），内容略');
+    buf.writeln('寻址设置: ${pathStyleSetting ? '路径(Path-Style)' : '虚拟主机(Virtual-Hosted)'}');
+    buf.writeln('客户端: aws_signature_v4 + ListObjectsV2 GET + UNSIGNED-PAYLOAD；传输强制 HTTP/1.1');
+    buf.writeln(
+      '说明: 浏览器直接打开桶 URL 而无 Authorization 时返回 401 属正常。'
+      '主请求为 ListObjectsV2（max-keys=1），不要求 manifest 已存在。'
+      'User-Agent 已贴近 @aws-sdk/client-s3（Node）。',
+    );
+
+    if (endpointRaw.trim().isEmpty || bucket.isEmpty || access.isEmpty || secret.isEmpty) {
+      buf.writeln('\n错误: Endpoint、Bucket、AccessKey、SecretKey 不能为空。');
+      return S3ConfigurationProbeResult(
+        success: false,
+        clipboardReport: buf.toString(),
+        shortMessage: '配置不完整',
+      );
+    }
+    final endpoint = endpointRaw.trim();
+    if (!endpoint.startsWith('http://') && !endpoint.startsWith('https://')) {
+      buf.writeln('\n错误: Endpoint 须以 http:// 或 https:// 开头。');
+      return S3ConfigurationProbeResult(
+        success: false,
+        clipboardReport: buf.toString(),
+        shortMessage: 'Endpoint 格式错误',
+      );
+    }
+
+    S3Client clientFor(bool pathStyle) => S3Client(
+          endpoint: endpoint,
+          region: regionRaw,
+          bucket: bucket,
+          accessKeyId: access,
+          secretAccessKey: secret,
+          usePathStyle: pathStyle,
+        );
+
+    final primary = await clientFor(pathStyleSetting).signedListObjectsV2Diagnostic(prefix: listPrefix, maxKeys: 1);
+    _s3ProbeAppendBlock(
+      buf,
+      pathStyleSetting ? '按设置：路径风格（ListObjectsV2）' : '按设置：虚拟主机（ListObjectsV2）',
+      primary,
+    );
+
+    if (_s3ProbeListSuccess(primary)) {
+      buf.writeln('\n--- 判定 ---');
+      buf.writeln('成功: HTTP 2xx，列举对象（ListObjectsV2）可用。');
+      return S3ConfigurationProbeResult(
+        success: true,
+        clipboardReport: buf.toString(),
+        shortMessage: '测试通过：可列举前缀下的对象',
+      );
+    }
+
+    if (primary.hadTransportError) {
+      buf.writeln('\n--- 判定 ---');
+      buf.writeln('传输/TLS 失败。');
+      return S3ConfigurationProbeResult(
+        success: false,
+        clipboardReport: buf.toString(),
+        shortMessage: '网络或 TLS 异常',
+      );
+    }
+
+    final probeVirtualHosted = s3EndpointAllowsVirtualHostedStyle(endpoint) &&
+        !s3EndpointLikelyNoVirtualHostedDns(endpoint) &&
+        (primary.statusCode == 401 || primary.statusCode == 403);
+
+    if (probeVirtualHosted) {
+      if (pathStyleSetting) {
+        final alt = await clientFor(false).signedListObjectsV2Diagnostic(prefix: listPrefix, maxKeys: 1);
+        _s3ProbeAppendBlock(buf, '自动对比：虚拟主机风格（关闭「S3 路径寻址」后将默认使用）', alt);
+        if (_s3ProbeListSuccess(alt)) {
+          buf.writeln('\n--- 判定 ---');
+          buf.writeln('路径风格 HTTP ${primary.statusCode}，虚拟主机风格可用。请在设置中关闭「S3 路径寻址」。');
+          return S3ConfigurationProbeResult(
+            success: true,
+            clipboardReport: buf.toString(),
+            shortMessage: '测试通过：请关闭「S3 路径寻址」后再同步',
+          );
+        }
+      } else {
+        final alt = await clientFor(true).signedListObjectsV2Diagnostic(prefix: listPrefix, maxKeys: 1);
+        _s3ProbeAppendBlock(buf, '自动对比：路径风格（开启「S3 路径寻址」后将默认使用）', alt);
+        if (_s3ProbeListSuccess(alt)) {
+          buf.writeln('\n--- 判定 ---');
+          buf.writeln('虚拟主机 HTTP ${primary.statusCode}，路径风格可用。请在设置中开启「S3 路径寻址」。');
+          return S3ConfigurationProbeResult(
+            success: true,
+            clipboardReport: buf.toString(),
+            shortMessage: '测试通过：请开启「S3 路径寻址」后再同步',
+          );
+        }
+      }
+    } else if (s3EndpointAllowsVirtualHostedStyle(endpoint) &&
+        s3EndpointLikelyNoVirtualHostedDns(endpoint) &&
+        pathStyleSetting &&
+        (primary.statusCode == 401 || primary.statusCode == 403)) {
+      buf.writeln(
+        '\n--- 虚拟主机风格 ---\n'
+        '已跳过自动对比: 当前 Endpoint 位于 *.cstcloud.cn 时，`{bucket}.s3...` 子域通常无法 DNS 解析，与路径风格鉴权无关。',
+      );
+    }
+
+    buf.writeln('\n--- 判定 ---');
+    buf.writeln('失败: 当前寻址 HTTP ${primary.statusCode}；若上文有「自动对比」仍失败，请核对密钥、Region 或联系网关提供方。');
+    if (primary.statusCode == 401) {
+      buf.writeln(
+        '\n补充: 请核对 List 权限与请求头；若仅有 Put/Get 而无 s3:ListBucket 前缀权限，也会失败。',
+      );
+    }
+    return S3ConfigurationProbeResult(
+      success: false,
+      clipboardReport: buf.toString(),
+      shortMessage: '服务端返回 HTTP ${primary.statusCode}',
+    );
+  }
+
+  /// 本机库行：本地随机盐派生的密钥。
+  Future<Map<String, Object?>?> _tryDecryptLocal(DbRecordRow row) async {
+    final aad = recordRowAad(row.guid, row.type, row.updatedAt);
+    try {
+      return await crypto.decryptJson(
+        key: vault.syncKey,
+        nonce: row.nonce,
+        ciphertext: row.ciphertext,
+        aad: aad,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// S3 上对象：优先按固定盐（与可迁移库一致）解密；失败则按旧版「与本地相同密钥」解密（兼容升级前已上传数据）。
+  Future<Map<String, Object?>?> _tryDecryptWireOrLegacy(DbRecordRow row) async {
+    final aad = recordRowAad(row.guid, row.type, row.updatedAt);
+    try {
+      return await _wireCrypto.decryptJson(
+        key: vault.wireSyncKey,
+        nonce: row.nonce,
+        ciphertext: row.ciphertext,
+        aad: aad,
+      );
+    } catch (_) {}
+    try {
+      return await crypto.decryptJson(
+        key: vault.syncKey,
+        nonce: row.nonce,
+        ciphertext: row.ciphertext,
+        aad: aad,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<DbRecordRow> _localRowToWireRow(DbRecordRow local) async {
+    final aad = recordRowAad(local.guid, local.type, local.updatedAt);
+    final plain = await crypto.decryptJson(
+      key: vault.syncKey,
+      nonce: local.nonce,
+      ciphertext: local.ciphertext,
+      aad: aad,
+    );
+    final blob = await _wireCrypto.encryptJson(
+      key: vault.wireSyncKey,
+      jsonMap: plain,
+      nonce: _wireCrypto.newNonce(),
+      aad: aad,
+    );
+    return DbRecordRow(
+      guid: local.guid,
+      type: local.type,
+      updatedAt: local.updatedAt,
+      deleted: local.deleted,
+      nonce: blob.nonce,
+      ciphertext: blob.ciphertext,
+    );
+  }
+
+  /// 将 S3 上的 wire/旧版密文转为本机库可存格式。
+  Future<DbRecordRow> _remoteRowToLocalRow(DbRecordRow remote) async {
+    final plain = await _tryDecryptWireOrLegacy(remote);
+    if (plain == null) {
+      throw StateError('无法解密远端记录: ${remote.guid}');
+    }
+    final aad = recordRowAad(remote.guid, remote.type, remote.updatedAt);
+    final blob = await crypto.encryptJson(
+      key: vault.syncKey,
+      jsonMap: plain,
+      nonce: crypto.newNonce(),
+      aad: aad,
+    );
+    return DbRecordRow(
+      guid: remote.guid,
+      type: remote.type,
+      updatedAt: remote.updatedAt,
+      deleted: remote.deleted,
+      nonce: blob.nonce,
+      ciphertext: blob.ciphertext,
+    );
+  }
+
+  Future<Uint8List> _encodeWireUpload(DbRecordRow local) async {
+    final wire = await _localRowToWireRow(local);
+    return _RowBytes.encode(wire);
+  }
+
+  Future<_Manifest> _manifestFromLocalRowsWire(List<DbRecordRow> rows) async {
+    final items = <String, _ManifestItem>{};
+    for (final r in rows) {
+      final w = await _localRowToWireRow(r);
+      items[r.guid] = _ManifestItem(
+        guid: w.guid,
+        type: w.type,
+        updatedAt: w.updatedAt,
+        deleted: w.deleted,
+        nonce: w.nonce,
+        ciphertext: w.ciphertext,
+      );
+    }
+    return _Manifest(items);
+  }
+
+  /// 与可迁移导入相同的冲突模型：内容一致（忽略 updatedAt）则自动对齐；否则弹窗由 [onConflict] 决定。
+  /// 多入口并发时串行执行；跨设备通过 S3 租约对象互斥（租约过期可抢占，避免死锁）。
+  Future<void> sync({required RecordMergeConflictResolver onConflict}) {
+    return _runExclusive(() => _syncOnce(onConflict));
+  }
+
+  Future<void> _syncOnce(RecordMergeConflictResolver onConflict) async {
+    late final S3BlobStore client;
+    if (blobStoreOverride != null) {
+      client = blobStoreOverride!;
+    } else {
+      final access = await settings.getS3AccessKey();
+      final secret = await settings.getS3SecretKey();
+      final endpoint = settings.s3Endpoint;
+      final bucket = settings.s3Bucket;
+      if (endpoint.isEmpty || bucket.isEmpty || access.isEmpty || secret.isEmpty) {
+        throw StateError('S3 配置不完整（Endpoint、Bucket、AccessKey、SecretKey 必填；Region 可留空）');
+      }
+      client = S3Client(
+        endpoint: endpoint,
+        region: settings.s3Region.trim(),
+        bucket: bucket,
+        accessKeyId: access,
+        secretAccessKey: secret,
+        usePathStyle: settings.s3UsePathStyle,
+      );
+    }
+
+    final holderId = const Uuid().v4();
+    final lockKey = '$_prefix/.accounts-manager-sync-lock.json';
+    await runWithS3SyncLease(
+      client: client,
+      lockObjectKey: lockKey,
+      holderId: holderId,
+      run: () async {
+        await _syncBody(client, onConflict);
+        await settings.setS3LastSyncSuccessEpochMs(DateTime.now().toUtc().millisecondsSinceEpoch);
+      },
+    );
+  }
+
+  Future<void> _syncBody(S3BlobStore client, RecordMergeConflictResolver onConflict) async {
+    final localRows = {for (final r in db.listAllRows()) r.guid: r};
+    final remoteManifestBytes = await client.getObject(_manifestKey);
+    final remoteManifest = remoteManifestBytes == null ? _Manifest.empty() : _Manifest.fromJsonBytes(remoteManifestBytes);
+
+    final allGuids = <String>{...localRows.keys, ...remoteManifest.items.keys};
+    final orderedGuids = allGuids.toList()..sort();
+    final bulk = RecordMergeBulkController();
+    final uuidGen = const Uuid();
+
+    for (final guid in orderedGuids) {
+      final local = localRows[guid];
+      final remote = remoteManifest.items[guid];
+
+      if (local == null && remote != null) {
+        final bytes = await client.getObject(recordObjectKey(guid));
+        if (bytes == null) continue;
+        final row = _RowBytes.decode(bytes);
+        final remoteDb = DbRecordRow(
+          guid: guid,
+          type: row.type,
+          updatedAt: row.updatedAt,
+          deleted: row.deleted,
+          nonce: row.nonce,
+          ciphertext: row.ciphertext,
+        );
+        final stored = await _remoteRowToLocalRow(remoteDb);
+        db.upsertRow(
+          guid: stored.guid,
+          type: stored.type,
+          updatedAt: stored.updatedAt,
+          deleted: stored.deleted,
+          nonce: stored.nonce,
+          ciphertext: stored.ciphertext,
+        );
+        continue;
+      }
+
+      if (local != null && remote == null) {
+        await client.putObject(recordObjectKey(guid), await _encodeWireUpload(local));
+        continue;
+      }
+
+      if (local != null && remote != null) {
+        final remoteBytes = await client.getObject(recordObjectKey(guid));
+        if (remoteBytes == null) continue;
+        final decoded = _RowBytes.decode(remoteBytes);
+        final remoteRow = DbRecordRow(
+          guid: guid,
+          type: decoded.type,
+          updatedAt: decoded.updatedAt,
+          deleted: decoded.deleted,
+          nonce: decoded.nonce,
+          ciphertext: decoded.ciphertext,
+        );
+
+        final localPlain = await _tryDecryptLocal(local);
+        final remotePlain = await _tryDecryptWireOrLegacy(remoteRow);
+
+        if (localPlain != null &&
+            remotePlain != null &&
+            recordContentEqualsIgnoringUpdatedAt(localPlain, remotePlain)) {
+          await client.putObject(recordObjectKey(guid), await _encodeWireUpload(local));
+          continue;
+        }
+
+        final op = await bulk.next(
+          RecordMergeConflict(
+            guid: guid,
+            type: local.type,
+            existingUpdatedAt: local.updatedAt,
+            incomingUpdatedAt: remoteRow.updatedAt,
+            existingJson: localPlain,
+            incomingJson: remotePlain,
+          ),
+          onConflict,
+        );
+
+        switch (op) {
+          case RecordMergeOp.skip:
+            await client.putObject(recordObjectKey(guid), await _encodeWireUpload(local));
+            break;
+          case RecordMergeOp.overwrite:
+            final incomingLocal = await _remoteRowToLocalRow(remoteRow);
+            db.upsertRow(
+              guid: guid,
+              type: incomingLocal.type,
+              updatedAt: incomingLocal.updatedAt,
+              deleted: incomingLocal.deleted,
+              nonce: incomingLocal.nonce,
+              ciphertext: incomingLocal.ciphertext,
+            );
+            break;
+          case RecordMergeOp.keepBothCopy:
+            if (remotePlain == null) {
+              throw StateError('无法解密云端记录，无法执行「保留两者」：$guid');
+            }
+            final copy = Map<String, Object?>.from(remotePlain);
+            copy['guid'] = uuidGen.v4();
+            copy['updatedAt'] = DateTime.now().toUtc().millisecondsSinceEpoch;
+            await upsertPlainJsonRow(db: db, crypto: crypto, key: vault.syncKey, jsonMap: copy);
+            final newGuid = copy['guid'] as String;
+            final inserted = db.getRow(newGuid);
+            if (inserted == null) throw StateError('写入失败：$newGuid');
+            await client.putObject(recordObjectKey(inserted.guid), await _encodeWireUpload(inserted));
+            break;
+        }
+      }
+    }
+
+    final newManifest = await _manifestFromLocalRowsWire(db.listAllRows());
+    await client.putObject(_manifestKey, newManifest.toJsonBytes(), contentType: 'application/json');
+
+    await vault.reloadFromDb();
+  }
+}
+
+class _ManifestItem {
+  _ManifestItem({
+    required this.guid,
+    required this.type,
+    required this.updatedAt,
+    required this.deleted,
+    required this.nonce,
+    required this.ciphertext,
+  });
+
+  final String guid;
+  final String type;
+  final int updatedAt;
+  final bool deleted;
+  final Uint8List nonce;
+  final Uint8List ciphertext;
+
+  Map<String, Object?> toJson() => {
+        'guid': guid,
+        'type': type,
+        'updatedAt': updatedAt,
+        'deleted': deleted,
+        'nonceB64': base64Encode(nonce),
+        'cipherB64': base64Encode(ciphertext),
+      };
+
+  static _ManifestItem fromJson(Map<String, Object?> json) => _ManifestItem(
+        guid: json['guid']!.toString(),
+        type: json['type']!.toString(),
+        updatedAt: (json['updatedAt'] as num).toInt(),
+        deleted: json['deleted'] == true,
+        nonce: base64Decode(json['nonceB64']!.toString()),
+        ciphertext: base64Decode(json['cipherB64']!.toString()),
+      );
+}
+
+class _Manifest {
+  _Manifest(this.items);
+  final Map<String, _ManifestItem> items;
+
+  static _Manifest empty() => _Manifest({});
+
+  Uint8List toJsonBytes() {
+    final obj = {
+      'schema': 1,
+      'generatedAt': DateTime.now().toUtc().millisecondsSinceEpoch,
+      'items': [for (final it in items.values) it.toJson()],
+    };
+    return Uint8List.fromList(utf8.encode(jsonEncode(obj)));
+  }
+
+  static _Manifest fromJsonBytes(Uint8List bytes) {
+    final decoded = jsonDecode(utf8.decode(bytes)) as Map;
+    final list = (decoded['items'] as List?) ?? const [];
+    final items = <String, _ManifestItem>{};
+    for (final e in list) {
+      final it = _ManifestItem.fromJson((e as Map).cast<String, Object?>());
+      items[it.guid] = it;
+    }
+    return _Manifest(items);
+  }
+}
+
+class _RowBytes {
+  static Uint8List encode(DbRecordRow row) {
+    final obj = {
+      'guid': row.guid,
+      'type': row.type,
+      'updatedAt': row.updatedAt,
+      'deleted': row.deleted,
+      'nonceB64': base64Encode(row.nonce),
+      'cipherB64': base64Encode(row.ciphertext),
+    };
+    return Uint8List.fromList(utf8.encode(jsonEncode(obj)));
+  }
+
+  static _DecodedRow decode(Uint8List bytes) {
+    final decoded = jsonDecode(utf8.decode(bytes)) as Map;
+    return _DecodedRow(
+      guid: decoded['guid']!.toString(),
+      type: decoded['type']!.toString(),
+      updatedAt: (decoded['updatedAt'] as num).toInt(),
+      deleted: decoded['deleted'] == true,
+      nonce: base64Decode(decoded['nonceB64']!.toString()),
+      ciphertext: base64Decode(decoded['cipherB64']!.toString()),
+    );
+  }
+}
+
+class _DecodedRow {
+  _DecodedRow({
+    required this.guid,
+    required this.type,
+    required this.updatedAt,
+    required this.deleted,
+    required this.nonce,
+    required this.ciphertext,
+  });
+
+  final String guid;
+  final String type;
+  final int updatedAt;
+  final bool deleted;
+  final Uint8List nonce;
+  final Uint8List ciphertext;
+}
+
+/// 串行化所有 [S3SyncService.sync] 调用（手动 + 自动），避免本进程内并发写 S3。
+class _S3SyncSerialExecutor {
+  Future<void> _tail = Future<void>.value();
+
+  Future<T> run<T>(Future<T> Function() fn) {
+    final completer = Completer<T>();
+    _tail = _tail.then((_) async {
+      try {
+        completer.complete(await fn());
+      } catch (e, st) {
+        completer.completeError(e, st);
+      }
+    });
+    return completer.future;
+  }
+}

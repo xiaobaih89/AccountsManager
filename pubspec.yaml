@@ -1,0 +1,44 @@
+name: accounts_manager
+description: Offline-first account manager with PIN-based encryption and S3 sync.
+publish_to: "none"
+
+version: 0.1.0+1
+
+environment:
+  sdk: ">=3.5.0 <4.0.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+  collection: ^1.19.0
+  cupertino_icons: ^1.0.8
+  file_picker: ^8.1.7
+  cryptography: ^2.7.0
+  flutter_secure_storage: ^9.2.2
+  http: ^1.2.2
+  intl: ^0.20.2
+  path: ^1.9.0
+  path_provider: ^2.1.5
+  shared_preferences: ^2.3.2
+  sqlite3: ^2.6.0
+  sqlite3_flutter_libs: ^0.5.28
+  uuid: ^4.5.1
+
+  # Android screenshot protection
+  flutter_windowmanager: ^0.2.0
+
+  # Windows screenshot protection (SetWindowDisplayAffinity)
+  win32: ^5.7.0
+  aws_signature_v4: ^0.6.10
+  aws_common: ^0.7.12
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^5.0.0
+  path_provider_platform_interface: ^2.1.2
+  plugin_platform_interface: ^2.1.8
+
+flutter:
+  uses-material-design: true

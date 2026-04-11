@@ -1,0 +1,55 @@
+# 账号管理器（Accounts Manager）
+
+面向 **Windows 10+** 与 **Android** 的离线优先账号与私密笔记管理：PIN 经 PBKDF2 派生密钥，数据以 AES-GCM 存入本地 SQLite，解锁后仅在内存中持有明文；支持检索、置顶、常用排序、剪贴板一键复制与超时清空、随机密码生成、**S3 兼容存储云同步**，以及**可迁移库**导出/导入。
+
+## 功能概览
+
+| 能力 | 说明 |
+|------|------|
+| 本地加密 | 本机随机盐 + PIN 派生密钥；记录级 nonce + AAD，SQLite 仅存密文 |
+| 账号与私密笔记 | CRUD、搜索、置顶、按常用/时间排序、相对时间展示 |
+| 剪贴板与密码 | 复制用户名/密码/条目；可配置自动清空秒数；随机密码生成 |
+| 可迁移库 | 固定盐重加密导出文件，跨设备需**同一 PIN**；导入时按 GUID 合并，冲突可跳过/覆盖/保留两份（导入前尝试备份 `.preimport` 快照） |
+| 云同步 | S3 兼容端点、SigV4、清单 + 逐条对象；远端租约锁防并发写；与可迁移库共用「线路上」密钥派生；冲突策略与导入一致；支持连接探测与前台自动同步（最小间隔） |
+| 安全与隐私 | Windows / Android 防截图（能力范围内）；可选阻止截图开关 |
+
+## 技术栈
+
+Flutter 3.x、Dart 3.5+、`cryptography`（AES-GCM）、`sqlite3` + `sqlite3_flutter_libs`、`aws_signature_v4`（S3 请求签名）。
+
+## 仓库与运行
+
+仓库已包含 **`android/`**、**`windows/`** 等平台工程（Flutter 标准模板）。克隆后：
+
+```bash
+flutter pub get
+flutter run -d windows
+# 或连接设备后
+flutter run -d <device-id>
+```
+
+### 测试
+
+```bash
+flutter test
+```
+
+云同步相关用例使用内存对象存储注入，**不访问真实 S3**、不读取本机填写的密钥。
+
+## 发布构建（GitHub Actions）
+
+推送符合 **`v*`** 的 tag（例如 `v0.1.0`）时，[Release 工作流](.github/workflows/release.yml) 会：
+
+- 在 **Windows** 上构建 Release 桌面版，并将 `runner/Release` 目录打为 **ZIP**；
+- 在 **Ubuntu** 上构建 **Release APK**；
+
+并在同一 tag 上创建 **GitHub Release**，附上上述制品（需仓库开启默认 `GITHUB_TOKEN` 写权限，一般公开仓库默认即可）。
+
+本地手动打包示例：
+
+```bash
+flutter build windows --release
+flutter build apk --release
+```
+
+> **说明**：当前 Android `release` 使用调试签名配置，便于本地与 CI 直接安装；若需上架应用商店，请在 `android/app` 中配置正式签名。
