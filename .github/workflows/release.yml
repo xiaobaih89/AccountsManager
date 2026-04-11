@@ -98,6 +98,26 @@ jobs:
       - name: Dependencies
         run: flutter pub get
 
+      - name: Configure Android release signing
+        env:
+          B64: ${{ secrets.ANDROID_SIGNING_KEY_BASE64 }}
+          STORE_PW: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_PW: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          set -e
+          if [ -z "$B64" ] || [ -z "$STORE_PW" ] || [ -z "$KEY_PW" ] || [ -z "$ALIAS" ]; then
+            echo "::error::缺少发布签名 Secret。请在仓库 Settings → Secrets and variables → Actions 中配置：ANDROID_SIGNING_KEY_BASE64、ANDROID_KEYSTORE_PASSWORD、ANDROID_KEY_PASSWORD、ANDROID_KEY_ALIAS（说明见 android/key.properties.example）。"
+            exit 1
+          fi
+          echo "$B64" | base64 -d > android/upload-keystore.jks
+          printf '%s\n' \
+            "storePassword=${STORE_PW}" \
+            "keyPassword=${KEY_PW}" \
+            "keyAlias=${ALIAS}" \
+            "storeFile=upload-keystore.jks" \
+            > android/key.properties
+
       - name: Accept Android licenses
         run: yes | flutter doctor --android-licenses || true
 

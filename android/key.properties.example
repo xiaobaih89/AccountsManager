@@ -1,0 +1,26 @@
+# 复制本文件为 android/key.properties 并填写（key.properties 已在 .gitignore 中，勿提交）。
+#
+# 【安全】upload-keystore.jks 与 key.properties 均已被 .gitignore 忽略，切勿 git add。
+# 别人 clone 仓库只能看到本说明文件，拿不到你的 .jks；GitHub 构建只在 Actions 运行时从
+# Secret 还原 keystore 到 CI 临时目录，不会把密钥写进仓库历史。
+#
+# 一、生成发布用 keystore（只需做一次，备份好 .jks 与密码）：
+#    cd android
+#    keytool -genkey -v -keystore upload-keystore.jks -keyalg RSA -keysize 2048 -validity 10000 -alias upload
+#
+# 二、本机打 release APK（与 GitHub Release 使用同一套密钥即可覆盖安装）：
+#    仅在本机：把 upload-keystore.jks 放到 android/（本地路径，不提交），再填写下面四项。
+#
+# 三、GitHub Actions：在仓库 Settings → Secrets and variables → Actions 中设置：
+#    ANDROID_SIGNING_KEY_BASE64  （对 upload-keystore.jks 整文件 base64 一行）
+#        Linux:  base64 -w0 upload-keystore.jks
+#        macOS:  base64 -i upload-keystore.jks | tr -d '\n'
+#        PowerShell: [Convert]::ToBase64String([IO.File]::ReadAllBytes("upload-keystore.jks"))
+#    ANDROID_KEYSTORE_PASSWORD
+#    ANDROID_KEY_ALIAS             （与 keytool -alias 一致，如 upload）
+#    ANDROID_KEY_PASSWORD
+#
+storePassword=
+keyPassword=
+keyAlias=upload
+storeFile=upload-keystore.jks
