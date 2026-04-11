@@ -6,6 +6,13 @@ enum RecordType {
 RecordType recordTypeFromString(String s) => s == 'note' ? RecordType.note : RecordType.account;
 String recordTypeToString(RecordType t) => t == RecordType.note ? 'note' : 'account';
 
+/// [copyWith] 中区分「未传入」与「显式设为 null」（否则无法清除可选配图字段）。
+class _CopyWithUnset {
+  const _CopyWithUnset();
+}
+
+const _kUnsetImageField = _CopyWithUnset();
+
 class AccountRecord {
   AccountRecord({
     required this.guid,
@@ -57,8 +64,8 @@ class AccountRecord {
     bool? isPinned,
     int? useCount,
     int? lastUsedAt,
-    String? imageMd5,
-    String? imageVaultEncB64,
+    Object? imageMd5 = _kUnsetImageField,
+    Object? imageVaultEncB64 = _kUnsetImageField,
   }) {
     return AccountRecord(
       guid: guid,
@@ -73,8 +80,10 @@ class AccountRecord {
       isPinned: isPinned ?? this.isPinned,
       useCount: useCount ?? this.useCount,
       lastUsedAt: lastUsedAt ?? this.lastUsedAt,
-      imageMd5: imageMd5 ?? this.imageMd5,
-      imageVaultEncB64: imageVaultEncB64 ?? this.imageVaultEncB64,
+      imageMd5: identical(imageMd5, _kUnsetImageField) ? this.imageMd5 : imageMd5 as String?,
+      imageVaultEncB64: identical(imageVaultEncB64, _kUnsetImageField)
+          ? this.imageVaultEncB64
+          : imageVaultEncB64 as String?,
     );
   }
 
@@ -147,8 +156,8 @@ class PrivateNote {
     String? content,
     List<String>? tags,
     bool? isPinned,
-    String? imageMd5,
-    String? imageVaultEncB64,
+    Object? imageMd5 = _kUnsetImageField,
+    Object? imageVaultEncB64 = _kUnsetImageField,
   }) {
     return PrivateNote(
       guid: guid,
@@ -157,8 +166,10 @@ class PrivateNote {
       content: content ?? this.content,
       tags: tags ?? this.tags,
       isPinned: isPinned ?? this.isPinned,
-      imageMd5: imageMd5 ?? this.imageMd5,
-      imageVaultEncB64: imageVaultEncB64 ?? this.imageVaultEncB64,
+      imageMd5: identical(imageMd5, _kUnsetImageField) ? this.imageMd5 : imageMd5 as String?,
+      imageVaultEncB64: identical(imageVaultEncB64, _kUnsetImageField)
+          ? this.imageVaultEncB64
+          : imageVaultEncB64 as String?,
     );
   }
 
