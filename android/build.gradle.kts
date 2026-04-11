@@ -1,7 +1,21 @@
+import com.android.build.gradle.LibraryExtension
+
 allprojects {
     repositories {
         google()
         mavenCentral()
+    }
+}
+
+// flutter_windowmanager 0.2.0 未声明 namespace，在 AGP 8+ 下会配置失败；与插件 AndroidManifest 的 package 对齐。
+subprojects {
+    val sub = this
+    sub.plugins.withId("com.android.library") {
+        if (sub.name == "flutter_windowmanager") {
+            sub.extensions.configure<LibraryExtension>("android") {
+                namespace = "io.adaptant.labs.flutter_windowmanager"
+            }
+        }
     }
 }
 
