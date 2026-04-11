@@ -25,10 +25,10 @@ dependencies:
   sqlite3_flutter_libs: ^0.5.28
   uuid: ^4.5.1
 
-  # Android screenshot protection
-  flutter_windowmanager: ^0.2.0
+  # Android：防截图/录屏（FLAG_SECURE，Embedding 兼容）
+  screen_protector: ^1.5.1
 
-  # Windows screenshot protection (SetWindowDisplayAffinity)
+  # Windows：防截图（SetWindowDisplayAffinity）
   win32: ^5.7.0
   aws_signature_v4: ^0.6.10
   aws_common: ^0.7.12

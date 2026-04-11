@@ -1,11 +1,10 @@
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter_windowmanager/flutter_windowmanager.dart';
+import 'package:screen_protector/screen_protector.dart';
 import 'package:win32/win32.dart';
 
 class SecurityService {
-  static const int _androidFlagSecure = 0x00002000;
   static const int _wdaNone = 0x0;
   static const int _wdaExcludeFromCapture = 0x11; // Windows 10 2004+
 
@@ -13,9 +12,9 @@ class SecurityService {
     try {
       if (Platform.isAndroid) {
         if (enabled) {
-          await FlutterWindowManager.addFlags(_androidFlagSecure);
+          await ScreenProtector.preventScreenshotOn();
         } else {
-          await FlutterWindowManager.clearFlags(_androidFlagSecure);
+          await ScreenProtector.preventScreenshotOff();
         }
         return;
       }
