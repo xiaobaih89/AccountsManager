@@ -1,4 +1,4 @@
-package com.example.accounts_manager
+package cn.zhuzijun.accounts_manager
 
 import io.flutter.embedding.android.FlutterActivity
 
