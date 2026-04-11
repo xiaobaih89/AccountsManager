@@ -8,9 +8,11 @@ import '../../app_state.dart';
 import '../../core/password_generator.dart';
 import '../../core/record_merge_conflict.dart';
 import '../../core/records.dart';
+import '../record_image_loader.dart';
 import '../time_utils.dart';
 import '../widgets/cloud_sync_conflict_dialog.dart';
 import '../widgets/obscuring_text_field.dart';
+import '../widgets/record_image_thumbnail.dart';
 import '../widgets/record_image_viewer.dart';
 
 class AccountsPage extends StatefulWidget {
@@ -70,7 +72,11 @@ class _AccountsPageState extends State<AccountsPage> {
     await widget.state.reload();
     if (!mounted) return;
     if (await widget.state.isS3Configured) {
-      await widget.state.runCloudDownloadOnly();
+      final leaseMsg = await widget.state.runCloudDownloadOnly();
+      if (!mounted) return;
+      if (leaseMsg != null) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(leaseMsg)));
+      }
     }
   }
 
@@ -142,6 +148,7 @@ class _AccountsPageState extends State<AccountsPage> {
     if (existing != null) {
       plainBefore = existing.toJson();
     }
+    if (!mounted) return;
     final result = await showDialog<_AccountEditorResult>(
       context: context,
       builder: (_) => _AccountEditorDialog(state: widget.state, existing: existing),
@@ -161,7 +168,10 @@ class _AccountsPageState extends State<AccountsPage> {
         created = await widget.state.vault.setAccountImageFromBytes(created, result.newImageBytes!);
       }
       await widget.state.reload();
-      await widget.state.afterRecordSaved(created.guid);
+      final leaseMsg = await widget.state.afterRecordSaved(created.guid);
+      if (mounted && leaseMsg != null) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(leaseMsg)));
+      }
     } else {
       await widget.state.vault.updateAccount(existing.copyWith(
         title: result.title,
@@ -181,7 +191,10 @@ class _AccountsPageState extends State<AccountsPage> {
         await widget.state.vault.setAccountImageFromBytes(cur, result.newImageBytes!);
       }
       await widget.state.reload();
-      await widget.state.afterRecordSaved(existing.guid, plainBefore: plainBefore);
+      final leaseMsg = await widget.state.afterRecordSaved(existing.guid, plainBefore: plainBefore);
+      if (mounted && leaseMsg != null) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(leaseMsg)));
+      }
     }
     if (mounted) setState(() {});
   }
@@ -328,10 +341,6 @@ class _AccountsPageState extends State<AccountsPage> {
   }
 
   Future<void> _openDetails(AccountRecord a) async {
-    if (a.imageMd5 != null && a.imageMd5!.isNotEmpty) {
-      await widget.state.ensureRecordImageLocal(a.guid);
-    }
-    if (!mounted) return;
     final matches = widget.state.vault.accounts.where((x) => x.guid == a.guid).toList();
     final acc = matches.isEmpty ? a : matches.first;
 
@@ -356,28 +365,7 @@ class _AccountsPageState extends State<AccountsPage> {
               Text(daysAgoText(acc.updatedAt), style: Theme.of(context).textTheme.bodySmall),
               const SizedBox(height: 12),
               if (acc.imageMd5 != null && acc.imageMd5!.isNotEmpty) ...[
-                FutureBuilder<Uint8List?>(
-                  future: widget.state.vault.decryptAccountImageBytes(acc),
-                  builder: (ctx, snap) {
-                    final bytes = snap.data;
-                    if (bytes == null) {
-                      return const Padding(
-                        padding: EdgeInsets.only(bottom: 8),
-                        child: Text('配图加载中或不可用…'),
-                      );
-                    }
-                    return Padding(
-                      padding: const EdgeInsets.only(bottom: 12),
-                      child: GestureDetector(
-                        onTap: () => showRecordImageViewer(context, imageBytes: bytes, guid: acc.guid),
-                        child: ClipRRect(
-                          borderRadius: BorderRadius.circular(8),
-                          child: Image.memory(bytes, height: 160, fit: BoxFit.cover),
-                        ),
-                      ),
-                    );
-                  },
-                ),
+                _AccountDetailSheetImage(state: widget.state, acc: acc),
               ],
               _kv('账号', acc.username),
               const SizedBox(height: 8),
@@ -419,6 +407,69 @@ class _AccountsPageState extends State<AccountsPage> {
         SizedBox(width: 72, child: Text(k, style: const TextStyle(fontWeight: FontWeight.w600))),
         Expanded(child: SelectableText(v)),
       ],
+    );
+  }
+}
+
+/// 账号详情底部配图：解密 [Future] 只创建一次，避免 BottomSheet 重建时重复解密。
+class _AccountDetailSheetImage extends StatefulWidget {
+  const _AccountDetailSheetImage({required this.state, required this.acc});
+
+  final AppState state;
+  final AccountRecord acc;
+
+  @override
+  State<_AccountDetailSheetImage> createState() => _AccountDetailSheetImageState();
+}
+
+class _AccountDetailSheetImageState extends State<_AccountDetailSheetImage> {
+  late final Future<Uint8List?> _future;
+
+  @override
+  void initState() {
+    super.initState();
+    _future = loadAccountDetailImage(widget.state, widget.acc);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return FutureBuilder<Uint8List?>(
+      future: _future,
+      builder: (ctx, snap) {
+        if (snap.connectionState != ConnectionState.done) {
+          return Padding(
+            padding: const EdgeInsets.only(bottom: 12),
+            child: RecordImagePlaceholder(height: 160, borderRadius: BorderRadius.circular(8)),
+          );
+        }
+        if (snap.hasError) {
+          return Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: Text('配图加载失败：${snap.error}'),
+          );
+        }
+        final bytes = snap.data;
+        if (bytes == null) {
+          return const Padding(
+            padding: EdgeInsets.only(bottom: 8),
+            child: Text('配图不可用（请下拉同步后重试）'),
+          );
+        }
+        return Padding(
+          padding: const EdgeInsets.only(bottom: 12),
+          child: SizedBox(
+            width: double.infinity,
+            height: 160,
+            child: RecordImageThumbnail(
+              bytes: bytes,
+              height: 160,
+              fit: BoxFit.cover,
+              borderRadius: BorderRadius.circular(8),
+              onTap: () => showRecordImageViewer(context, imageBytes: bytes, guid: widget.acc.guid),
+            ),
+          ),
+        );
+      },
     );
   }
 }
@@ -470,6 +521,19 @@ class _AccountEditorDialogState extends State<_AccountEditorDialog> {
   final _picker = ImagePicker();
   Uint8List? _pickedImageBytes;
   bool _clearImage = false;
+
+  late final Future<Uint8List?> _existingImageDecryptFuture;
+
+  @override
+  void initState() {
+    super.initState();
+    final a = widget.existing;
+    if (a != null && a.imageMd5 != null && a.imageMd5!.isNotEmpty) {
+      _existingImageDecryptFuture = loadAccountDetailImage(widget.state, a);
+    } else {
+      _existingImageDecryptFuture = Future<Uint8List?>.value(null);
+    }
+  }
 
   @override
   void dispose() {
@@ -531,17 +595,25 @@ class _AccountEditorDialogState extends State<_AccountEditorDialog> {
               if (_pickedImageBytes != null)
                 Padding(
                   padding: const EdgeInsets.only(top: 8),
-                  child: Image.memory(_pickedImageBytes!, height: 100, fit: BoxFit.contain),
+                  child: RecordImageThumbnail(bytes: _pickedImageBytes!, height: 100),
                 )
               else if (hadImage && !_clearImage && widget.existing != null)
                 Padding(
                   padding: const EdgeInsets.only(top: 8),
                   child: FutureBuilder<Uint8List?>(
-                    future: widget.state.vault.decryptAccountImageBytes(widget.existing!),
+                    future: _existingImageDecryptFuture,
                     builder: (ctx, snap) {
+                      if (snap.connectionState != ConnectionState.done) {
+                        return const RecordImagePlaceholder(height: 100, borderRadius: BorderRadius.all(Radius.circular(8)));
+                      }
+                      if (snap.hasError) {
+                        return Text('配图加载失败：${snap.error}');
+                      }
                       final b = snap.data;
-                      if (b == null) return const Text('（当前配图已加密，保存前可替换）');
-                      return Image.memory(b, height: 100, fit: BoxFit.contain);
+                      if (b == null) {
+                        return const Text('（当前无本地配图，保存前可重新选择）');
+                      }
+                      return RecordImageThumbnail(bytes: b, height: 100);
                     },
                   ),
                 ),

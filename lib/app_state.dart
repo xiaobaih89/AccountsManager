@@ -14,6 +14,7 @@ import 'core/record_merge_storage.dart';
 import 'core/record_row_aad.dart';
 import 'core/security_service.dart';
 import 'core/settings_service.dart';
+import 'core/s3/s3_sync_lock.dart';
 import 'core/s3/s3_sync_service.dart';
 import 'core/user_identity.dart';
 import 'core/vault_repository.dart';
@@ -192,35 +193,47 @@ class AppState extends ChangeNotifier {
   }
 
   /// 仅下载云端并合并；返回的冲突 GUID 写入 [cloudConflictGuids]。
-  Future<void> runCloudDownloadOnly() async {
-    if (!await isS3Configured) return;
+  /// 成功或未配置 S3 时返回 null；若远端租约被其他客户端占用则返回可展示给用户的提示文案。
+  Future<String?> runCloudDownloadOnly() async {
+    if (!await isS3Configured) return null;
     final svc = S3SyncService(
       settings: settings,
       db: db,
       crypto: vault.crypto,
       vault: vault,
     );
-    final more = await svc.syncDownloadOnly();
-    cloudConflictGuids.addAll(more);
-    await reload();
-    notifyListeners();
+    try {
+      final more = await svc.syncDownloadOnly();
+      cloudConflictGuids.addAll(more);
+      await reload();
+      notifyListeners();
+      return null;
+    } on S3SyncLeaseHeldException catch (e) {
+      return e.message;
+    }
   }
 
   /// 写入记录后尝试同步该条；失败则加入冲突集合。
-  Future<void> afterRecordSaved(String guid, {Map<String, Object?>? plainBefore}) async {
-    if (!await isS3Configured) return;
+  /// 正常完成返回 null；若被同步租约拒绝则返回提示文案（未更新冲突标记）。
+  Future<String?> afterRecordSaved(String guid, {Map<String, Object?>? plainBefore}) async {
+    if (!await isS3Configured) return null;
     final svc = S3SyncService(
       settings: settings,
       db: db,
       crypto: vault.crypto,
       vault: vault,
     );
-    final ok = await svc.syncSingleRecordAfterSave(guid, plainBefore: plainBefore);
-    if (!ok) {
-      cloudConflictGuids.add(guid);
-      notifyListeners();
-    } else {
-      if (cloudConflictGuids.remove(guid)) notifyListeners();
+    try {
+      final ok = await svc.syncSingleRecordAfterSave(guid, plainBefore: plainBefore);
+      if (!ok) {
+        cloudConflictGuids.add(guid);
+        notifyListeners();
+      } else {
+        if (cloudConflictGuids.remove(guid)) notifyListeners();
+      }
+      return null;
+    } on S3SyncLeaseHeldException catch (e) {
+      return e.message;
     }
   }
 

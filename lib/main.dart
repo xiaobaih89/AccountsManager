@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:media_store_plus/media_store_plus.dart';
 import 'package:sqlite3_flutter_libs/sqlite3_flutter_libs.dart';
 
 import 'app_state.dart';
@@ -11,6 +12,9 @@ Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   if (Platform.isAndroid) {
     await applyWorkaroundToOpenSqlite3OnOldAndroidVersions();
+    await MediaStore.ensureInitialized();
+    // media_store_plus 要求非空；保存到公共「下载」目录时配合 FilePath.root 使用。
+    MediaStore.appFolder = 'accounts_manager';
   }
   runApp(const AccountsManagerApp());
 }

@@ -11,6 +11,8 @@
     <!-- 配图：相册读取（image_picker）；Android 13+ 用 READ_MEDIA_IMAGES -->
     <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+    <!-- API 29 及以下直接写外存；API 30+ 配图保存走 MediaStore，无需「所有文件」权限 -->
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
 
     <application
         android:label="accounts_manager"

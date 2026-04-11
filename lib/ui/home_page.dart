@@ -30,8 +30,12 @@ class _HomePageState extends State<HomePage> {
     if (!widget.state.isUnlocked) return;
     if (!await widget.state.isS3Configured) return;
     try {
-      await widget.state.runCloudDownloadOnly();
-    } catch (_) {/* 静默 */}
+      final leaseMsg = await widget.state.runCloudDownloadOnly();
+      if (!mounted) return;
+      if (leaseMsg != null) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(leaseMsg)));
+      }
+    } catch (_) {/* 网络等其它错误，启动时静默 */}
   }
 
   @override

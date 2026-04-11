@@ -5,10 +5,12 @@ import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 
 import '../../app_state.dart';
+import '../record_image_loader.dart';
 import '../../core/record_merge_conflict.dart';
 import '../../core/records.dart';
 import '../time_utils.dart';
 import '../widgets/cloud_sync_conflict_dialog.dart';
+import '../widgets/record_image_thumbnail.dart';
 import '../widgets/record_image_viewer.dart';
 
 class NotesPage extends StatefulWidget {
@@ -54,7 +56,11 @@ class _NotesPageState extends State<NotesPage> {
     await widget.state.reload();
     if (!mounted) return;
     if (await widget.state.isS3Configured) {
-      await widget.state.runCloudDownloadOnly();
+      final leaseMsg = await widget.state.runCloudDownloadOnly();
+      if (!mounted) return;
+      if (leaseMsg != null) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(leaseMsg)));
+      }
     }
   }
 
@@ -105,9 +111,6 @@ class _NotesPageState extends State<NotesPage> {
   }
 
   Future<void> _openEditor({PrivateNote? existing}) async {
-    if (existing != null && existing.imageMd5 != null && existing.imageMd5!.isNotEmpty) {
-      await widget.state.ensureRecordImageLocal(existing.guid);
-    }
     Map<String, Object?>? plainBefore;
     if (existing != null) {
       plainBefore = existing.toJson();
@@ -124,7 +127,10 @@ class _NotesPageState extends State<NotesPage> {
         created = await widget.state.vault.setNoteImageFromBytes(created, result.newImageBytes!);
       }
       await widget.state.reload();
-      await widget.state.afterRecordSaved(created.guid);
+      final leaseMsg = await widget.state.afterRecordSaved(created.guid);
+      if (mounted && leaseMsg != null) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(leaseMsg)));
+      }
     } else {
       await widget.state.vault.updateNote(existing.copyWith(
         title: result.title,
@@ -140,7 +146,10 @@ class _NotesPageState extends State<NotesPage> {
         await widget.state.vault.setNoteImageFromBytes(cur, result.newImageBytes!);
       }
       await widget.state.reload();
-      await widget.state.afterRecordSaved(existing.guid, plainBefore: plainBefore);
+      final leaseMsg = await widget.state.afterRecordSaved(existing.guid, plainBefore: plainBefore);
+      if (mounted && leaseMsg != null) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(leaseMsg)));
+      }
     }
     if (mounted) setState(() {});
   }
@@ -289,6 +298,19 @@ class _NoteEditorDialogState extends State<_NoteEditorDialog> {
   Uint8List? _pickedImageBytes;
   bool _clearImage = false;
 
+  late final Future<Uint8List?> _existingImageDecryptFuture;
+
+  @override
+  void initState() {
+    super.initState();
+    final n = widget.existing;
+    if (n != null && n.imageMd5 != null && n.imageMd5!.isNotEmpty) {
+      _existingImageDecryptFuture = loadNoteDetailImage(widget.state, n);
+    } else {
+      _existingImageDecryptFuture = Future<Uint8List?>.value(null);
+    }
+  }
+
   @override
   void dispose() {
     title.dispose();
@@ -339,22 +361,32 @@ class _NoteEditorDialogState extends State<_NoteEditorDialog> {
               if (_pickedImageBytes != null)
                 Padding(
                   padding: const EdgeInsets.only(top: 8),
-                  child: GestureDetector(
+                  child: RecordImageThumbnail(
+                    bytes: _pickedImageBytes!,
+                    height: 120,
                     onTap: () => showRecordImageViewer(context, imageBytes: _pickedImageBytes!, guid: widget.existing?.guid ?? 'new'),
-                    child: Image.memory(_pickedImageBytes!, height: 120, fit: BoxFit.contain),
                   ),
                 )
               else if (hadImage && !_clearImage && widget.existing != null)
                 Padding(
                   padding: const EdgeInsets.only(top: 8),
                   child: FutureBuilder<Uint8List?>(
-                    future: widget.state.vault.decryptNoteImageBytes(widget.existing!),
+                    future: _existingImageDecryptFuture,
                     builder: (ctx, snap) {
+                      if (snap.connectionState != ConnectionState.done) {
+                        return const RecordImagePlaceholder(height: 120, borderRadius: BorderRadius.all(Radius.circular(8)));
+                      }
+                      if (snap.hasError) {
+                        return Text('配图加载失败：${snap.error}');
+                      }
                       final b = snap.data;
-                      if (b == null) return const Text('（配图加载中…）');
-                      return GestureDetector(
+                      if (b == null) {
+                        return const Text('（无本地配图数据，请同步或重新选择图片）');
+                      }
+                      return RecordImageThumbnail(
+                        bytes: b,
+                        height: 120,
                         onTap: () => showRecordImageViewer(context, imageBytes: b, guid: widget.existing!.guid),
-                        child: Image.memory(b, height: 120, fit: BoxFit.contain),
                       );
                     },
                   ),
