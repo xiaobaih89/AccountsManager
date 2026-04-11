@@ -6,6 +6,7 @@ import 'package:accounts_manager/core/crypto_service.dart';
 import 'package:accounts_manager/core/db_service.dart';
 import 'package:accounts_manager/core/portable_database.dart';
 import 'package:accounts_manager/core/record_merge_conflict.dart';
+import 'package:accounts_manager/core/record_row_aad.dart';
 import 'package:accounts_manager/core/settings_service.dart';
 import 'package:accounts_manager/core/s3/s3_sync_lock.dart';
 import 'package:accounts_manager/core/s3/s3_sync_service.dart';
@@ -19,6 +20,13 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'support/fake_path_provider.dart';
 import 'support/memory_s3_blob_store.dart';
+
+/// 最小 1×1 PNG，用于配图同步/可迁移测试。
+final Uint8List kTinyPngBytes = Uint8List.fromList(
+  base64Decode(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+  ),
+);
 
 Future<RecordMergeDecision> _alwaysOverwrite(RecordMergeConflict _) async =>
     RecordMergeDecision.overwrite;
@@ -64,6 +72,11 @@ void main() {
     final vault1 = VaultRepository(db: db1, crypto: crypto1);
     await vault1.unlockWithPin('123456');
     await vault1.createAccount(title: '导出标题', username: 'u1', password: 'p1');
+    await vault1.setAccountImageFromBytes(vault1.accounts.single, kTinyPngBytes);
+    final exportedMd5 = vault1.accounts.single.imageMd5;
+    final exportedVaultB64 = vault1.accounts.single.imageVaultEncB64;
+    expect(exportedMd5, isNotNull);
+    expect(exportedVaultB64, isNotNull);
 
     final exportPath = p.join(tempRoot.path, 'portable_export.db');
     await PortableDatabase.exportToPath(
@@ -94,6 +107,8 @@ void main() {
     expect(vault2.accounts, hasLength(1));
     expect(vault2.accounts.single.title, '导出标题');
     expect(vault2.accounts.single.username, 'u1');
+    expect(vault2.accounts.single.imageMd5, exportedMd5);
+    expect(vault2.accounts.single.imageVaultEncB64, exportedVaultB64);
     db2.close();
   });
 
@@ -139,6 +154,90 @@ void main() {
     expect(vaultB.accounts, hasLength(1));
     expect(vaultB.accounts.single.title, '云端一条');
     expect(vaultB.accounts.single.username, 'sync_u');
+    dbB.close();
+  });
+
+  test('双设备 S3：.img 上传；B 全量同步不拉 .img；ensure 拉取一次后再次 ensure 不重复 GET', () async {
+    final t = await _testSettings('8888');
+    final settings = t.settings;
+    await settings.setS3FolderBase('accounts_manager');
+    final prefix = settings.effectiveObjectPrefix;
+
+    final dbA = DbService(databaseFilePathOverride: p.join(tempRoot.path, 'img_a.db'));
+    await dbA.open();
+    final cryptoA = CryptoService(salt: settings.localPbkdf2Salt);
+    final vaultA = VaultRepository(db: dbA, crypto: cryptoA);
+    await vaultA.unlockWithPin('8888');
+    await vaultA.createAccount(title: '带图', username: 'u', password: 'p');
+    final guid = vaultA.accounts.single.guid;
+    await vaultA.setAccountImageFromBytes(vaultA.accounts.single, kTinyPngBytes);
+
+    final syncA = S3SyncService(
+      settings: settings,
+      db: dbA,
+      crypto: cryptoA,
+      vault: vaultA,
+      blobStoreOverride: sharedBlob,
+    );
+    await syncA.sync(onConflict: _alwaysOverwrite);
+
+    final imgKey = '$prefix/records/$guid.img';
+    expect(sharedBlob.snapshot.containsKey(imgKey), isTrue);
+
+    final binKey = '$prefix/records/$guid.bin';
+    final binOuter = jsonDecode(utf8.decode(sharedBlob.snapshot[binKey]!)) as Map<String, dynamic>;
+    final wireNonce = base64Decode(binOuter['nonceB64']! as String);
+    final wireCipher = base64Decode(binOuter['cipherB64']! as String);
+    final binUpdatedAt = (binOuter['updatedAt'] as num).toInt();
+    final wireCryptoProbe = CryptoService(salt: PortableDatabase.exportSalt);
+    final wireKeyProbe = await wireCryptoProbe.deriveKeyFromPin('8888');
+    final wirePlainProbe = await wireCryptoProbe.decryptJson(
+      key: wireKeyProbe,
+      nonce: wireNonce,
+      ciphertext: wireCipher,
+      aad: recordRowAad(guid, 'account', binUpdatedAt),
+    );
+    expect(wirePlainProbe['imageMd5'], isNotNull, reason: 'wire 明文须含 imageMd5');
+
+    dbA.close();
+
+    sharedBlob.getObjectCounts.clear();
+
+    final dbB = DbService(databaseFilePathOverride: p.join(tempRoot.path, 'img_b.db'));
+    await dbB.open();
+    final cryptoB = CryptoService(salt: settings.localPbkdf2Salt);
+    final vaultB = VaultRepository(db: dbB, crypto: cryptoB);
+    await vaultB.unlockWithPin('8888');
+
+    final syncB = S3SyncService(
+      settings: settings,
+      db: dbB,
+      crypto: cryptoB,
+      vault: vaultB,
+      blobStoreOverride: sharedBlob,
+    );
+    await syncB.sync(onConflict: _alwaysOverwrite);
+    await vaultB.reloadFromDb();
+
+    expect(vaultB.accounts.single.imageMd5, isNotNull);
+    expect(vaultB.accounts.single.imageVaultEncB64, isNull);
+    expect(await vaultB.decryptAccountImageBytes(vaultB.accounts.single), isNull);
+
+    final getsAfterSync = sharedBlob.getObjectCounts[imgKey] ?? 0;
+    expect(getsAfterSync, 0);
+
+    await syncB.ensureRecordImageCached(guid);
+    await vaultB.reloadFromDb();
+
+    expect(vaultB.accounts.single.imageVaultEncB64, isNotNull);
+    expect(await vaultB.decryptAccountImageBytes(vaultB.accounts.single), isNotNull);
+
+    final getsAfterFirstEnsure = sharedBlob.getObjectCounts[imgKey] ?? 0;
+    expect(getsAfterFirstEnsure, 1);
+
+    await syncB.ensureRecordImageCached(guid);
+    expect(sharedBlob.getObjectCounts[imgKey] ?? 0, 1);
+
     dbB.close();
   });
 

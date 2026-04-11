@@ -6,14 +6,21 @@ import 'package:accounts_manager/core/s3/s3_blob_store.dart';
 class MemoryS3BlobStore implements S3BlobStore {
   final Map<String, Uint8List> _objects = {};
 
+  /// 各 key 的 [getObject] 调用次数（用于断言懒加载未重复 GET）。
+  final Map<String, int> getObjectCounts = {};
+
   Map<String, Uint8List> get snapshot => Map.unmodifiable(
         _objects.map((k, v) => MapEntry(k, Uint8List.fromList(v))),
       );
 
-  void clear() => _objects.clear();
+  void clear() {
+    _objects.clear();
+    getObjectCounts.clear();
+  }
 
   @override
   Future<Uint8List?> getObject(String key) async {
+    getObjectCounts[key] = (getObjectCounts[key] ?? 0) + 1;
     final v = _objects[key];
     return v == null ? null : Uint8List.fromList(v);
   }

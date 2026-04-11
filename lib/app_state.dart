@@ -229,6 +229,20 @@ class AppState extends ChangeNotifier {
   }
 
   /// 拉取本地与云端明文，用于冲突弹窗对比（需已配置 S3）。
+  /// 详情展示前：若仅有 [imageMd5] 而无本地 vault 缓存，从 S3 拉取 `.img`。
+  Future<void> ensureRecordImageLocal(String guid) async {
+    if (!await isS3Configured) return;
+    final svc = S3SyncService(
+      settings: settings,
+      db: db,
+      crypto: vault.crypto,
+      vault: vault,
+    );
+    await svc.ensureRecordImageCached(guid);
+    await reload();
+    notifyListeners();
+  }
+
   Future<RecordMergeConflict?> loadCloudConflictComparison(String guid) async {
     if (!await isS3Configured) return null;
     final svc = S3SyncService(

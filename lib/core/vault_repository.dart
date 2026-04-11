@@ -1,9 +1,12 @@
+import 'dart:typed_data';
+
 import 'package:cryptography/cryptography.dart';
 import 'package:uuid/uuid.dart';
 
 import 'crypto_service.dart';
 import 'db_service.dart';
 import 'portable_database.dart';
+import 'record_image_codec.dart';
 import 'record_row_aad.dart';
 import 'records.dart';
 
@@ -177,14 +180,7 @@ class VaultRepository {
   Future<void> updateNote(PrivateNote note) async {
     final key = _requireKey();
     final updatedAt = DateTime.now().toUtc().millisecondsSinceEpoch;
-    final updated = PrivateNote(
-      guid: note.guid,
-      updatedAt: updatedAt,
-      title: note.title,
-      content: note.content,
-      tags: note.tags,
-      isPinned: note.isPinned,
-    );
+    final updated = note.copyWith(updatedAt: updatedAt);
     await _saveEncrypted(
       guid: updated.guid,
       type: 'note',
@@ -227,14 +223,7 @@ class VaultRepository {
   Future<void> togglePinnedNote(PrivateNote note) async {
     final key = _requireKey();
     final updatedAt = DateTime.now().toUtc().millisecondsSinceEpoch;
-    final updated = PrivateNote(
-      guid: note.guid,
-      updatedAt: updatedAt,
-      title: note.title,
-      content: note.content,
-      tags: note.tags,
-      isPinned: !note.isPinned,
-    );
+    final updated = note.copyWith(updatedAt: updatedAt, isPinned: !note.isPinned);
     await _saveEncrypted(
       guid: updated.guid,
       type: 'note',
@@ -244,6 +233,85 @@ class VaultRepository {
       key: key,
     );
     notes = [for (final n in notes) if (n.guid == updated.guid) updated else n];
+  }
+
+  /// 设置账号配图（原始字节）；清除请用 [clearAccountImage]。
+  Future<AccountRecord> setAccountImageFromBytes(AccountRecord record, Uint8List rawBytes) async {
+    final key = _requireKey();
+    final wk = wireSyncKey;
+    final wireCrypto = CryptoService(salt: PortableDatabase.exportSalt);
+    final vaultB64 = await vaultEncryptImageToBase64(
+      cryptoSvc: crypto,
+      vaultKey: key,
+      guid: record.guid,
+      rawBytes: rawBytes,
+    );
+    final wireBlob = await wireEncryptImageBytes(
+      wireCrypto: wireCrypto,
+      wireKey: wk,
+      guid: record.guid,
+      rawBytes: rawBytes,
+    );
+    final md5 = md5HexOfBytes(wireBlob);
+    final updated = record.copyWith(imageVaultEncB64: vaultB64, imageMd5: md5);
+    await updateAccount(updated);
+    return accounts.firstWhere((a) => a.guid == record.guid);
+  }
+
+  Future<AccountRecord> clearAccountImage(AccountRecord record) async {
+    final updated = record.copyWith(imageMd5: null, imageVaultEncB64: null);
+    await updateAccount(updated);
+    return accounts.firstWhere((a) => a.guid == record.guid);
+  }
+
+  Future<PrivateNote> setNoteImageFromBytes(PrivateNote note, Uint8List rawBytes) async {
+    final key = _requireKey();
+    final wk = wireSyncKey;
+    final wireCrypto = CryptoService(salt: PortableDatabase.exportSalt);
+    final vaultB64 = await vaultEncryptImageToBase64(
+      cryptoSvc: crypto,
+      vaultKey: key,
+      guid: note.guid,
+      rawBytes: rawBytes,
+    );
+    final wireBlob = await wireEncryptImageBytes(
+      wireCrypto: wireCrypto,
+      wireKey: wk,
+      guid: note.guid,
+      rawBytes: rawBytes,
+    );
+    final md5 = md5HexOfBytes(wireBlob);
+    final updated = note.copyWith(imageVaultEncB64: vaultB64, imageMd5: md5);
+    await updateNote(updated);
+    return notes.firstWhere((n) => n.guid == note.guid);
+  }
+
+  Future<PrivateNote> clearNoteImage(PrivateNote note) async {
+    final updated = note.copyWith(imageMd5: null, imageVaultEncB64: null);
+    await updateNote(updated);
+    return notes.firstWhere((n) => n.guid == note.guid);
+  }
+
+  Future<Uint8List?> decryptAccountImageBytes(AccountRecord a) async {
+    final b64 = a.imageVaultEncB64;
+    if (b64 == null || b64.isEmpty) return null;
+    return vaultDecryptImageFromBase64(
+      cryptoSvc: crypto,
+      vaultKey: syncKey,
+      guid: a.guid,
+      imageVaultEncB64: b64,
+    );
+  }
+
+  Future<Uint8List?> decryptNoteImageBytes(PrivateNote n) async {
+    final b64 = n.imageVaultEncB64;
+    if (b64 == null || b64.isEmpty) return null;
+    return vaultDecryptImageFromBase64(
+      cryptoSvc: crypto,
+      vaultKey: syncKey,
+      guid: n.guid,
+      imageVaultEncB64: b64,
+    );
   }
 
   Future<void> _saveEncrypted({

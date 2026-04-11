@@ -20,6 +20,8 @@ class AccountRecord {
     required this.isPinned,
     required this.useCount,
     required this.lastUsedAt,
+    this.imageMd5,
+    this.imageVaultEncB64,
   });
 
   final String guid;
@@ -37,6 +39,12 @@ class AccountRecord {
   final int useCount;
   final int? lastUsedAt;
 
+  /// 云端 `.img` 对象字节 MD5（小写 hex）；无图时为 null。
+  final String? imageMd5;
+
+  /// 仅本地：保险库加密后的图片 Base64。
+  final String? imageVaultEncB64;
+
   AccountRecord copyWith({
     int? updatedAt,
     String? title,
@@ -49,6 +57,8 @@ class AccountRecord {
     bool? isPinned,
     int? useCount,
     int? lastUsedAt,
+    String? imageMd5,
+    String? imageVaultEncB64,
   }) {
     return AccountRecord(
       guid: guid,
@@ -63,6 +73,8 @@ class AccountRecord {
       isPinned: isPinned ?? this.isPinned,
       useCount: useCount ?? this.useCount,
       lastUsedAt: lastUsedAt ?? this.lastUsedAt,
+      imageMd5: imageMd5 ?? this.imageMd5,
+      imageVaultEncB64: imageVaultEncB64 ?? this.imageVaultEncB64,
     );
   }
 
@@ -80,6 +92,8 @@ class AccountRecord {
         'isPinned': isPinned,
         'useCount': useCount,
         'lastUsedAt': lastUsedAt,
+        if (imageMd5 != null) 'imageMd5': imageMd5,
+        if (imageVaultEncB64 != null) 'imageVaultEncB64': imageVaultEncB64,
       };
 
   static AccountRecord fromJson(Map<String, Object?> json) {
@@ -97,6 +111,8 @@ class AccountRecord {
       isPinned: json['isPinned'] == true,
       useCount: (json['useCount'] as num?)?.toInt() ?? 0,
       lastUsedAt: (json['lastUsedAt'] as num?)?.toInt(),
+      imageMd5: json['imageMd5']?.toString(),
+      imageVaultEncB64: json['imageVaultEncB64']?.toString(),
     );
   }
 }
@@ -109,6 +125,8 @@ class PrivateNote {
     required this.content,
     required this.tags,
     required this.isPinned,
+    this.imageMd5,
+    this.imageVaultEncB64,
   });
 
   final String guid;
@@ -120,6 +138,30 @@ class PrivateNote {
 
   final bool isPinned;
 
+  final String? imageMd5;
+  final String? imageVaultEncB64;
+
+  PrivateNote copyWith({
+    int? updatedAt,
+    String? title,
+    String? content,
+    List<String>? tags,
+    bool? isPinned,
+    String? imageMd5,
+    String? imageVaultEncB64,
+  }) {
+    return PrivateNote(
+      guid: guid,
+      updatedAt: updatedAt ?? this.updatedAt,
+      title: title ?? this.title,
+      content: content ?? this.content,
+      tags: tags ?? this.tags,
+      isPinned: isPinned ?? this.isPinned,
+      imageMd5: imageMd5 ?? this.imageMd5,
+      imageVaultEncB64: imageVaultEncB64 ?? this.imageVaultEncB64,
+    );
+  }
+
   Map<String, Object?> toJson() => {
         'type': 'note',
         'guid': guid,
@@ -128,6 +170,8 @@ class PrivateNote {
         'content': content,
         'tags': tags,
         'isPinned': isPinned,
+        if (imageMd5 != null) 'imageMd5': imageMd5,
+        if (imageVaultEncB64 != null) 'imageVaultEncB64': imageVaultEncB64,
       };
 
   static PrivateNote fromJson(Map<String, Object?> json) {
@@ -139,7 +183,8 @@ class PrivateNote {
       content: (json['content'] ?? '').toString(),
       tags: tags,
       isPinned: json['isPinned'] == true,
+      imageMd5: json['imageMd5']?.toString(),
+      imageVaultEncB64: json['imageVaultEncB64']?.toString(),
     );
   }
 }
-

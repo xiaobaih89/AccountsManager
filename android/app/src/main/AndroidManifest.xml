@@ -8,6 +8,9 @@
     <!-- 未声明：定位/相机/麦克风/通讯录/短信/日历/身体传感器/全屏通知等 — 当前功能不需要 -->
     <!-- 存储：导出/导入 DB 使用系统文件选择器（SAF），Android 10+ 一般不需 READ/WRITE 外部存储权限 -->
     <!-- 通知：未使用 Notification API，无需 Android 13+ 的 POST_NOTIFICATIONS -->
+    <!-- 配图：相册读取（image_picker）；Android 13+ 用 READ_MEDIA_IMAGES -->
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
 
     <application
         android:label="accounts_manager"

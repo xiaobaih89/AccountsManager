@@ -8,7 +8,9 @@ import '../crypto_service.dart';
 import '../db_service.dart';
 import '../record_merge_conflict.dart';
 import '../portable_database.dart';
+import '../record_image_codec.dart';
 import '../record_merge_storage.dart';
+import '../record_plaintext_wire.dart';
 import '../record_row_aad.dart';
 import '../settings_service.dart';
 import '../vault_repository.dart';
@@ -109,6 +111,9 @@ class S3SyncService {
   String get _prefix => settings.effectiveObjectPrefix;
   String get _manifestKey => s3ManifestObjectKey(settings);
   String recordObjectKey(String guid) => '$_prefix/records/$guid.bin';
+
+  /// 云端配图对象（wire 加密字节）；与 [recordObjectKey] 配套。
+  String recordImageObjectKey(String guid) => '$_prefix/records/$guid.img';
 
   /// 仅下载合并：不向云端上传；本地与云端明文不一致时记入 [conflictGuids] 且不覆盖本地。
   Future<Set<String>> syncDownloadOnly() {
@@ -287,9 +292,9 @@ class S3SyncService {
 
     final remoteBytes = await client.getObject(recordObjectKey(guid));
     if (remoteBytes == null) {
-      await client.putObject(recordObjectKey(guid), await _encodeWireUpload(local));
+      await client.putObject(recordObjectKey(guid), await _encodeWireUpload(client, local));
       final newManifest = await _manifestFromLocalRowsWire(db.listAllRows());
-      await client.putObject(_manifestKey, newManifest.toJsonBytes(), contentType: 'application/json');
+      await _uploadManifest(client, newManifest);
       await vault.reloadFromDb();
       return true;
     }
@@ -316,9 +321,9 @@ class S3SyncService {
           key: vault.syncKey,
           jsonMap: merged,
         );
-        await client.putObject(recordObjectKey(guid), await _encodeWireUpload(db.getRow(guid)!));
+        await client.putObject(recordObjectKey(guid), await _encodeWireUpload(client, db.getRow(guid)!));
         final newManifest = await _manifestFromLocalRowsWire(db.listAllRows());
-        await client.putObject(_manifestKey, newManifest.toJsonBytes(), contentType: 'application/json');
+        await _uploadManifest(client, newManifest);
         await vault.reloadFromDb();
       }
       return true;
@@ -327,9 +332,9 @@ class S3SyncService {
     final remoteMatchesOld =
         plainBefore != null && recordContentEqualsIgnoringUpdatedAt(remotePlain, plainBefore);
     if (remoteMatchesOld) {
-      await client.putObject(recordObjectKey(guid), await _encodeWireUpload(local));
+      await client.putObject(recordObjectKey(guid), await _encodeWireUpload(client, local));
       final newManifest = await _manifestFromLocalRowsWire(db.listAllRows());
-      await client.putObject(_manifestKey, newManifest.toJsonBytes(), contentType: 'application/json');
+      await _uploadManifest(client, newManifest);
       await vault.reloadFromDb();
       return true;
     }
@@ -353,9 +358,9 @@ class S3SyncService {
       run: () async {
         final local = db.getRow(guid);
         if (local == null) return;
-        await client.putObject(recordObjectKey(guid), await _encodeWireUpload(local));
+        await client.putObject(recordObjectKey(guid), await _encodeWireUpload(client, local));
         final newManifest = await _manifestFromLocalRowsWire(db.listAllRows());
-        await client.putObject(_manifestKey, newManifest.toJsonBytes(), contentType: 'application/json');
+        await _uploadManifest(client, newManifest);
         await vault.reloadFromDb();
         await settings.setS3LastSyncSuccessEpochMs(DateTime.now().toUtc().millisecondsSinceEpoch);
       },
@@ -435,13 +440,36 @@ class S3SyncService {
         final copy = Map<String, Object?>.from(remotePlain);
         copy['guid'] = uuidGen.v4();
         copy['updatedAt'] = DateTime.now().toUtc().millisecondsSinceEpoch;
-        await upsertPlainJsonRow(db: db, crypto: crypto, key: vault.syncKey, jsonMap: copy);
         final newGuid = copy['guid'] as String;
+        final imgBytes = await client.getObject(recordImageObjectKey(guid));
+        if (imgBytes != null) {
+          final raw = await wireDecryptImageBytes(
+            wireCrypto: _wireCrypto,
+            wireKey: vault.wireSyncKey,
+            guid: guid,
+            wireBlob: imgBytes,
+          );
+          final newWire = await wireEncryptImageBytes(
+            wireCrypto: _wireCrypto,
+            wireKey: vault.wireSyncKey,
+            guid: newGuid,
+            rawBytes: raw,
+          );
+          await client.putObject(recordImageObjectKey(newGuid), newWire);
+          copy[kImageMd5Key] = md5HexOfBytes(newWire);
+          copy[kImageVaultEncB64Key] = await vaultEncryptImageToBase64(
+            cryptoSvc: crypto,
+            vaultKey: vault.syncKey,
+            guid: newGuid,
+            rawBytes: raw,
+          );
+        }
+        await upsertPlainJsonRow(db: db, crypto: crypto, key: vault.syncKey, jsonMap: copy);
         final inserted = db.getRow(newGuid);
         if (inserted == null) throw StateError('写入失败：$newGuid');
-        await client.putObject(recordObjectKey(inserted.guid), await _encodeWireUpload(inserted));
+        await client.putObject(recordObjectKey(inserted.guid), await _encodeWireUpload(client, inserted));
         final newManifest = await _manifestFromLocalRowsWire(db.listAllRows());
-        await client.putObject(_manifestKey, newManifest.toJsonBytes(), contentType: 'application/json');
+        await _uploadManifest(client, newManifest);
         await vault.reloadFromDb();
         await settings.setS3LastSyncSuccessEpochMs(DateTime.now().toUtc().millisecondsSinceEpoch);
       },
@@ -503,6 +531,43 @@ class S3SyncService {
       existingJson: localPlain,
       incomingJson: remotePlain,
     );
+  }
+
+  /// 若记录含配图 MD5 但本地无 vault 缓存，从 S3 拉取 `.img` 并写回本地。
+  Future<void> ensureRecordImageCached(String guid) async {
+    await _runExclusive(() => _ensureRecordImageCachedBody(guid));
+  }
+
+  Future<void> _ensureRecordImageCachedBody(String guid) async {
+    final client = await _requireClient();
+    final row = db.getRow(guid);
+    if (row == null) return;
+    final plain = await _tryDecryptLocal(row);
+    if (plain == null) return;
+    final md5 = plain[kImageMd5Key]?.toString();
+    if (md5 == null || md5.isEmpty) return;
+    final vaultField = plain[kImageVaultEncB64Key]?.toString();
+    if (vaultField != null && vaultField.isNotEmpty) return;
+
+    final imgBytes = await client.getObject(recordImageObjectKey(guid));
+    if (imgBytes == null) return;
+
+    final raw = await wireDecryptImageBytes(
+      wireCrypto: _wireCrypto,
+      wireKey: vault.wireSyncKey,
+      guid: guid,
+      wireBlob: imgBytes,
+    );
+    final vaultB64 = await vaultEncryptImageToBase64(
+      cryptoSvc: crypto,
+      vaultKey: vault.syncKey,
+      guid: guid,
+      rawBytes: raw,
+    );
+    final merged = Map<String, Object?>.from(plain);
+    merged[kImageVaultEncB64Key] = vaultB64;
+    await upsertPlainJsonRow(db: db, crypto: crypto, key: vault.syncKey, jsonMap: merged);
+    await vault.reloadFromDb();
   }
 
   /// 校验 Endpoint/密钥/Region 与 **ListObjectsV2**（不要求清单文件已存在）；不读写本地库、不弹冲突窗。
@@ -691,9 +756,18 @@ class S3SyncService {
       ciphertext: local.ciphertext,
       aad: aad,
     );
+    return _localRowToWireRowFromPlain(local, plain);
+  }
+
+  Future<DbRecordRow> _localRowToWireRowFromPlain(
+    DbRecordRow local,
+    Map<String, Object?> localPlain,
+  ) async {
+    final aad = recordRowAad(local.guid, local.type, local.updatedAt);
+    final wirePlain = stripVaultImageForWire(localPlain);
     final blob = await _wireCrypto.encryptJson(
       key: vault.wireSyncKey,
-      jsonMap: plain,
+      jsonMap: wirePlain,
       nonce: _wireCrypto.newNonce(),
       aad: aad,
     );
@@ -713,10 +787,19 @@ class S3SyncService {
     if (plain == null) {
       throw StateError('无法解密远端记录: ${remote.guid}');
     }
+    Map<String, Object?>? prevPlain;
+    final existing = db.getRow(remote.guid);
+    if (existing != null) {
+      prevPlain = await _tryDecryptLocal(existing);
+    }
+    final merged = mergeWirePlainWithLocalImageCache(
+      wirePlain: plain,
+      previousLocalPlain: prevPlain,
+    );
     final aad = recordRowAad(remote.guid, remote.type, remote.updatedAt);
     final blob = await crypto.encryptJson(
       key: vault.syncKey,
-      jsonMap: plain,
+      jsonMap: merged,
       nonce: crypto.newNonce(),
       aad: aad,
     );
@@ -730,9 +813,64 @@ class S3SyncService {
     );
   }
 
-  Future<Uint8List> _encodeWireUpload(DbRecordRow local) async {
-    final wire = await _localRowToWireRow(local);
+  Future<void> _syncRecordImageFromLocalPlain(
+    S3BlobStore client,
+    String guid,
+    Map<String, Object?> localPlain,
+  ) async {
+    final vaultB64 = localPlain[kImageVaultEncB64Key]?.toString();
+    final imgKey = recordImageObjectKey(guid);
+    if (vaultB64 != null && vaultB64.isNotEmpty) {
+      final raw = await vaultDecryptImageFromBase64(
+        cryptoSvc: crypto,
+        vaultKey: vault.syncKey,
+        guid: guid,
+        imageVaultEncB64: vaultB64,
+      );
+      final wireBlob = await wireEncryptImageBytes(
+        wireCrypto: _wireCrypto,
+        wireKey: vault.wireSyncKey,
+        guid: guid,
+        rawBytes: raw,
+      );
+      await client.putObject(imgKey, wireBlob, contentType: 'application/octet-stream');
+    } else {
+      final md5 = localPlain[kImageMd5Key]?.toString();
+      if (md5 != null && md5.isNotEmpty) {
+        // 仅有 wire 侧 MD5、尚未懒加载 vault 配图：保留远端已有 .img。
+        return;
+      }
+      try {
+        await client.deleteObject(imgKey);
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _syncAllRecordImagesFromLocal(S3BlobStore client) async {
+    for (final r in db.listAllRows()) {
+      if (r.deleted) continue;
+      final plain = await _tryDecryptLocal(r);
+      if (plain == null) continue;
+      await _syncRecordImageFromLocalPlain(client, r.guid, plain);
+    }
+  }
+
+  Future<Uint8List> _encodeWireUpload(S3BlobStore client, DbRecordRow local) async {
+    final aad = recordRowAad(local.guid, local.type, local.updatedAt);
+    final plain = await crypto.decryptJson(
+      key: vault.syncKey,
+      nonce: local.nonce,
+      ciphertext: local.ciphertext,
+      aad: aad,
+    );
+    await _syncRecordImageFromLocalPlain(client, local.guid, plain);
+    final wire = await _localRowToWireRowFromPlain(local, plain);
     return _RowBytes.encode(wire);
+  }
+
+  Future<void> _uploadManifest(S3BlobStore client, _Manifest manifest) async {
+    await _syncAllRecordImagesFromLocal(client);
+    await client.putObject(_manifestKey, manifest.toJsonBytes(), contentType: 'application/json');
   }
 
   Future<_Manifest> _manifestFromLocalRowsWire(List<DbRecordRow> rows) async {
@@ -831,7 +969,7 @@ class S3SyncService {
       }
 
       if (local != null && remote == null) {
-        await client.putObject(recordObjectKey(guid), await _encodeWireUpload(local));
+        await client.putObject(recordObjectKey(guid), await _encodeWireUpload(client, local));
         continue;
       }
 
@@ -864,7 +1002,7 @@ class S3SyncService {
             );
           }
           final row = db.getRow(guid)!;
-          await client.putObject(recordObjectKey(guid), await _encodeWireUpload(row));
+          await client.putObject(recordObjectKey(guid), await _encodeWireUpload(client, row));
           continue;
         }
 
@@ -882,7 +1020,7 @@ class S3SyncService {
 
         switch (op) {
           case RecordMergeOp.skip:
-            await client.putObject(recordObjectKey(guid), await _encodeWireUpload(local));
+            await client.putObject(recordObjectKey(guid), await _encodeWireUpload(client, local));
             break;
           case RecordMergeOp.overwrite:
             final incomingLocal = await _remoteRowToLocalRow(remoteRow);
@@ -906,14 +1044,14 @@ class S3SyncService {
             final newGuid = copy['guid'] as String;
             final inserted = db.getRow(newGuid);
             if (inserted == null) throw StateError('写入失败：$newGuid');
-            await client.putObject(recordObjectKey(inserted.guid), await _encodeWireUpload(inserted));
+            await client.putObject(recordObjectKey(inserted.guid), await _encodeWireUpload(client, inserted));
             break;
         }
       }
     }
 
     final newManifest = await _manifestFromLocalRowsWire(db.listAllRows());
-    await client.putObject(_manifestKey, newManifest.toJsonBytes(), contentType: 'application/json');
+    await _uploadManifest(client, newManifest);
 
     await vault.reloadFromDb();
   }

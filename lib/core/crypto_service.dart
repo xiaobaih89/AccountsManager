@@ -84,6 +84,46 @@ class CryptoService {
     final decoded = jsonDecode(utf8.decode(clearBytes));
     return (decoded as Map).cast<String, Object?>();
   }
+
+  /// 加密任意字节（与 [encryptJson] 相同的 AES-GCM 封装格式）。
+  Future<EncryptedBlob> encryptBytes({
+    required SecretKey key,
+    required Uint8List plain,
+    required Uint8List nonce,
+    required List<int> aad,
+  }) async {
+    final secretBox = await _cipher.encrypt(
+      plain,
+      secretKey: key,
+      nonce: nonce,
+      aad: aad,
+    );
+    final combined = Uint8List(secretBox.cipherText.length + secretBox.mac.bytes.length)
+      ..setAll(0, secretBox.cipherText)
+      ..setAll(secretBox.cipherText.length, secretBox.mac.bytes);
+    return EncryptedBlob(nonce: Uint8List.fromList(secretBox.nonce), ciphertext: combined);
+  }
+
+  Future<Uint8List> decryptBytes({
+    required SecretKey key,
+    required Uint8List nonce,
+    required Uint8List ciphertext,
+    required List<int> aad,
+  }) async {
+    if (ciphertext.length < 16) {
+      throw StateError('Ciphertext too short');
+    }
+    final macBytes = ciphertext.sublist(ciphertext.length - 16);
+    final cipherTextBytes = ciphertext.sublist(0, ciphertext.length - 16);
+    final secretBox = SecretBox(
+      cipherTextBytes,
+      nonce: nonce,
+      mac: Mac(macBytes),
+    );
+    return Uint8List.fromList(
+      await _cipher.decrypt(secretBox, secretKey: key, aad: aad),
+    );
+  }
 }
 
 class EncryptedBlob {

@@ -1,12 +1,15 @@
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:image_picker/image_picker.dart';
 
 import '../../app_state.dart';
 import '../../core/record_merge_conflict.dart';
 import '../../core/records.dart';
 import '../time_utils.dart';
 import '../widgets/cloud_sync_conflict_dialog.dart';
+import '../widgets/record_image_viewer.dart';
 
 class NotesPage extends StatefulWidget {
   const NotesPage({super.key, required this.state});
@@ -102,28 +105,40 @@ class _NotesPageState extends State<NotesPage> {
   }
 
   Future<void> _openEditor({PrivateNote? existing}) async {
+    if (existing != null && existing.imageMd5 != null && existing.imageMd5!.isNotEmpty) {
+      await widget.state.ensureRecordImageLocal(existing.guid);
+    }
     Map<String, Object?>? plainBefore;
     if (existing != null) {
       plainBefore = existing.toJson();
     }
+    if (!mounted) return;
     final result = await showDialog<_NoteEditorResult>(
       context: context,
-      builder: (_) => _NoteEditorDialog(existing: existing),
+      builder: (_) => _NoteEditorDialog(state: widget.state, existing: existing),
     );
     if (result == null) return;
     if (existing == null) {
-      final created = await widget.state.vault.createNote(title: result.title, content: result.content, tags: result.tags);
+      var created = await widget.state.vault.createNote(title: result.title, content: result.content, tags: result.tags);
+      if (result.newImageBytes != null) {
+        created = await widget.state.vault.setNoteImageFromBytes(created, result.newImageBytes!);
+      }
       await widget.state.reload();
       await widget.state.afterRecordSaved(created.guid);
     } else {
-      await widget.state.vault.updateNote(PrivateNote(
-        guid: existing.guid,
-        updatedAt: existing.updatedAt,
+      await widget.state.vault.updateNote(existing.copyWith(
         title: result.title,
         content: result.content,
         tags: result.tags,
-        isPinned: existing.isPinned,
       ));
+      await widget.state.reload();
+      var cur = widget.state.vault.notes.firstWhere((n) => n.guid == existing.guid);
+      if (result.clearImage) {
+        cur = await widget.state.vault.clearNoteImage(cur);
+      }
+      if (result.newImageBytes != null) {
+        await widget.state.vault.setNoteImageFromBytes(cur, result.newImageBytes!);
+      }
       await widget.state.reload();
       await widget.state.afterRecordSaved(existing.guid, plainBefore: plainBefore);
     }
@@ -242,14 +257,23 @@ class _NotesPageState extends State<NotesPage> {
 }
 
 class _NoteEditorResult {
-  _NoteEditorResult({required this.title, required this.content, required this.tags});
+  _NoteEditorResult({
+    required this.title,
+    required this.content,
+    required this.tags,
+    this.newImageBytes,
+    this.clearImage = false,
+  });
   final String title;
   final String content;
   final List<String> tags;
+  final Uint8List? newImageBytes;
+  final bool clearImage;
 }
 
 class _NoteEditorDialog extends StatefulWidget {
-  const _NoteEditorDialog({required this.existing});
+  const _NoteEditorDialog({required this.state, required this.existing});
+  final AppState state;
   final PrivateNote? existing;
 
   @override
@@ -261,6 +285,10 @@ class _NoteEditorDialogState extends State<_NoteEditorDialog> {
   late final content = TextEditingController(text: widget.existing?.content ?? '');
   late final tags = TextEditingController(text: (widget.existing?.tags ?? const <String>[]).join(','));
 
+  final _picker = ImagePicker();
+  Uint8List? _pickedImageBytes;
+  bool _clearImage = false;
+
   @override
   void dispose() {
     title.dispose();
@@ -269,8 +297,19 @@ class _NoteEditorDialogState extends State<_NoteEditorDialog> {
     super.dispose();
   }
 
+  Future<void> _pickImage() async {
+    final x = await _picker.pickImage(source: ImageSource.gallery);
+    if (x == null) return;
+    final bytes = await x.readAsBytes();
+    setState(() {
+      _pickedImageBytes = bytes;
+      _clearImage = false;
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
+    final hadImage = widget.existing?.imageMd5 != null && widget.existing!.imageMd5!.isNotEmpty;
     return AlertDialog(
       title: Text(widget.existing == null ? '新增笔记' : '编辑笔记'),
       content: SingleChildScrollView(
@@ -282,6 +321,44 @@ class _NoteEditorDialogState extends State<_NoteEditorDialog> {
               TextField(controller: title, decoration: const InputDecoration(labelText: '标题')),
               const SizedBox(height: 8),
               TextField(controller: tags, decoration: const InputDecoration(labelText: '标签（逗号分隔）')),
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  OutlinedButton.icon(onPressed: _pickImage, icon: const Icon(Icons.image_outlined), label: const Text('选择配图')),
+                  const SizedBox(width: 8),
+                  if (hadImage || _pickedImageBytes != null)
+                    TextButton(
+                      onPressed: () => setState(() {
+                        _pickedImageBytes = null;
+                        _clearImage = true;
+                      }),
+                      child: const Text('清除配图'),
+                    ),
+                ],
+              ),
+              if (_pickedImageBytes != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: GestureDetector(
+                    onTap: () => showRecordImageViewer(context, imageBytes: _pickedImageBytes!, guid: widget.existing?.guid ?? 'new'),
+                    child: Image.memory(_pickedImageBytes!, height: 120, fit: BoxFit.contain),
+                  ),
+                )
+              else if (hadImage && !_clearImage && widget.existing != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: FutureBuilder<Uint8List?>(
+                    future: widget.state.vault.decryptNoteImageBytes(widget.existing!),
+                    builder: (ctx, snap) {
+                      final b = snap.data;
+                      if (b == null) return const Text('（配图加载中…）');
+                      return GestureDetector(
+                        onTap: () => showRecordImageViewer(context, imageBytes: b, guid: widget.existing!.guid),
+                        child: Image.memory(b, height: 120, fit: BoxFit.contain),
+                      );
+                    },
+                  ),
+                ),
               const SizedBox(height: 8),
               TextField(controller: content, decoration: const InputDecoration(labelText: '内容'), maxLines: 10),
             ],
@@ -303,6 +380,8 @@ class _NoteEditorDialogState extends State<_NoteEditorDialog> {
                     .where((e) => e.isNotEmpty)
                     .toSet()
                     .toList(),
+                newImageBytes: _pickedImageBytes,
+                clearImage: _clearImage,
               ),
             );
           },

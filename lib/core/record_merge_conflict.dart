@@ -101,7 +101,8 @@ Map<String, Object?> normalizeRecordForCompare(Map<String, Object?> m) {
   final o = Map<String, Object?>.from(m)
     ..remove('updatedAt')
     ..remove('lastUsedAt')
-    ..remove('useCount');
+    ..remove('useCount')
+    ..remove('imageVaultEncB64');
   final tags = o['tags'];
   if (tags is List) {
     final sorted = tags.map((e) => e.toString()).toList()..sort();

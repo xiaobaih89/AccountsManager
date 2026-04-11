@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:image_picker/image_picker.dart';
 
 import '../../app_state.dart';
 import '../../core/password_generator.dart';
@@ -10,6 +11,7 @@ import '../../core/records.dart';
 import '../time_utils.dart';
 import '../widgets/cloud_sync_conflict_dialog.dart';
 import '../widgets/obscuring_text_field.dart';
+import '../widgets/record_image_viewer.dart';
 
 class AccountsPage extends StatefulWidget {
   const AccountsPage({super.key, required this.state});
@@ -142,11 +144,11 @@ class _AccountsPageState extends State<AccountsPage> {
     }
     final result = await showDialog<_AccountEditorResult>(
       context: context,
-      builder: (_) => _AccountEditorDialog(existing: existing),
+      builder: (_) => _AccountEditorDialog(state: widget.state, existing: existing),
     );
     if (result == null) return;
     if (existing == null) {
-      final created = await widget.state.vault.createAccount(
+      var created = await widget.state.vault.createAccount(
         title: result.title,
         username: result.username,
         password: result.password,
@@ -155,6 +157,9 @@ class _AccountsPageState extends State<AccountsPage> {
         tags: result.tags,
         remark: result.remark,
       );
+      if (result.newImageBytes != null) {
+        created = await widget.state.vault.setAccountImageFromBytes(created, result.newImageBytes!);
+      }
       await widget.state.reload();
       await widget.state.afterRecordSaved(created.guid);
     } else {
@@ -167,6 +172,14 @@ class _AccountsPageState extends State<AccountsPage> {
         tags: result.tags,
         remark: result.remark,
       ));
+      await widget.state.reload();
+      var cur = widget.state.vault.accounts.firstWhere((a) => a.guid == existing.guid);
+      if (result.clearImage) {
+        cur = await widget.state.vault.clearAccountImage(cur);
+      }
+      if (result.newImageBytes != null) {
+        await widget.state.vault.setAccountImageFromBytes(cur, result.newImageBytes!);
+      }
       await widget.state.reload();
       await widget.state.afterRecordSaved(existing.guid, plainBefore: plainBefore);
     }
@@ -315,6 +328,13 @@ class _AccountsPageState extends State<AccountsPage> {
   }
 
   Future<void> _openDetails(AccountRecord a) async {
+    if (a.imageMd5 != null && a.imageMd5!.isNotEmpty) {
+      await widget.state.ensureRecordImageLocal(a.guid);
+    }
+    if (!mounted) return;
+    final matches = widget.state.vault.accounts.where((x) => x.guid == a.guid).toList();
+    final acc = matches.isEmpty ? a : matches.first;
+
     await showModalBottomSheet<void>(
       context: context,
       showDragHandle: true,
@@ -331,28 +351,52 @@ class _AccountsPageState extends State<AccountsPage> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Text(a.title.isEmpty ? '(未命名)' : a.title, style: Theme.of(context).textTheme.titleLarge),
+              Text(acc.title.isEmpty ? '(未命名)' : acc.title, style: Theme.of(context).textTheme.titleLarge),
               const SizedBox(height: 6),
-              Text(daysAgoText(a.updatedAt), style: Theme.of(context).textTheme.bodySmall),
+              Text(daysAgoText(acc.updatedAt), style: Theme.of(context).textTheme.bodySmall),
               const SizedBox(height: 12),
-              _kv('账号', a.username),
+              if (acc.imageMd5 != null && acc.imageMd5!.isNotEmpty) ...[
+                FutureBuilder<Uint8List?>(
+                  future: widget.state.vault.decryptAccountImageBytes(acc),
+                  builder: (ctx, snap) {
+                    final bytes = snap.data;
+                    if (bytes == null) {
+                      return const Padding(
+                        padding: EdgeInsets.only(bottom: 8),
+                        child: Text('配图加载中或不可用…'),
+                      );
+                    }
+                    return Padding(
+                      padding: const EdgeInsets.only(bottom: 12),
+                      child: GestureDetector(
+                        onTap: () => showRecordImageViewer(context, imageBytes: bytes, guid: acc.guid),
+                        child: ClipRRect(
+                          borderRadius: BorderRadius.circular(8),
+                          child: Image.memory(bytes, height: 160, fit: BoxFit.cover),
+                        ),
+                      ),
+                    );
+                  },
+                ),
+              ],
+              _kv('账号', acc.username),
               const SizedBox(height: 8),
               _kv('密码', '••••••••'),
               const SizedBox(height: 8),
-              if (a.phone.isNotEmpty) _kv('手机', a.phone),
-              if (a.email.isNotEmpty) _kv('邮箱', a.email),
-              if (a.tags.isNotEmpty) _kv('标签', a.tags.join(', ')),
-              if (a.remark.isNotEmpty) _kv('备注', a.remark),
+              if (acc.phone.isNotEmpty) _kv('手机', acc.phone),
+              if (acc.email.isNotEmpty) _kv('邮箱', acc.email),
+              if (acc.tags.isNotEmpty) _kv('标签', acc.tags.join(', ')),
+              if (acc.remark.isNotEmpty) _kv('备注', acc.remark),
               const SizedBox(height: 12),
               Row(
                 children: [
-                  Expanded(child: OutlinedButton.icon(onPressed: () => _copy('账号', a.username), icon: const Icon(Icons.copy), label: const Text('复制账号'))),
+                  Expanded(child: OutlinedButton.icon(onPressed: () => _copy('账号', acc.username), icon: const Icon(Icons.copy), label: const Text('复制账号'))),
                   const SizedBox(width: 8),
                   Expanded(
                     child: FilledButton.icon(
                       onPressed: () async {
-                        await _copy('密码', a.password);
-                        await widget.state.vault.markAccountUsed(a);
+                        await _copy('密码', acc.password);
+                        await widget.state.vault.markAccountUsed(acc);
                         await widget.state.reload();
                       },
                       icon: const Icon(Icons.copy),
@@ -388,6 +432,8 @@ class _AccountEditorResult {
     required this.email,
     required this.tags,
     required this.remark,
+    this.newImageBytes,
+    this.clearImage = false,
   });
 
   final String title;
@@ -397,11 +443,14 @@ class _AccountEditorResult {
   final String email;
   final List<String> tags;
   final String remark;
+  final Uint8List? newImageBytes;
+  final bool clearImage;
 }
 
 class _AccountEditorDialog extends StatefulWidget {
-  const _AccountEditorDialog({required this.existing});
+  const _AccountEditorDialog({required this.state, required this.existing});
 
+  final AppState state;
   final AccountRecord? existing;
 
   @override
@@ -418,6 +467,9 @@ class _AccountEditorDialogState extends State<_AccountEditorDialog> {
   late final remark = TextEditingController(text: widget.existing?.remark ?? '');
 
   PasswordGenOptions gen = PasswordGenOptions(length: 8);
+  final _picker = ImagePicker();
+  Uint8List? _pickedImageBytes;
+  bool _clearImage = false;
 
   @override
   void dispose() {
@@ -437,8 +489,19 @@ class _AccountEditorDialogState extends State<_AccountEditorDialog> {
     });
   }
 
+  Future<void> _pickImage() async {
+    final x = await _picker.pickImage(source: ImageSource.gallery);
+    if (x == null) return;
+    final bytes = await x.readAsBytes();
+    setState(() {
+      _pickedImageBytes = bytes;
+      _clearImage = false;
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
+    final hadImage = widget.existing?.imageMd5 != null && widget.existing!.imageMd5!.isNotEmpty;
     return AlertDialog(
       title: Text(widget.existing == null ? '新增账号' : '编辑账号'),
       content: SingleChildScrollView(
@@ -450,6 +513,38 @@ class _AccountEditorDialogState extends State<_AccountEditorDialog> {
               TextField(controller: title, decoration: const InputDecoration(labelText: '网址/APP名', border: OutlineInputBorder())),
               const SizedBox(height: 8),
               TextField(controller: username, decoration: const InputDecoration(labelText: '账号', border: OutlineInputBorder())),
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  OutlinedButton.icon(onPressed: _pickImage, icon: const Icon(Icons.image_outlined), label: const Text('选择配图')),
+                  const SizedBox(width: 8),
+                  if (hadImage || _pickedImageBytes != null)
+                    TextButton(
+                      onPressed: () => setState(() {
+                        _pickedImageBytes = null;
+                        _clearImage = true;
+                      }),
+                      child: const Text('清除配图'),
+                    ),
+                ],
+              ),
+              if (_pickedImageBytes != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: Image.memory(_pickedImageBytes!, height: 100, fit: BoxFit.contain),
+                )
+              else if (hadImage && !_clearImage && widget.existing != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: FutureBuilder<Uint8List?>(
+                    future: widget.state.vault.decryptAccountImageBytes(widget.existing!),
+                    builder: (ctx, snap) {
+                      final b = snap.data;
+                      if (b == null) return const Text('（当前配图已加密，保存前可替换）');
+                      return Image.memory(b, height: 100, fit: BoxFit.contain);
+                    },
+                  ),
+                ),
               const SizedBox(height: 8),
               ObscuringTextField(
                 controller: password,
@@ -542,6 +637,8 @@ class _AccountEditorDialogState extends State<_AccountEditorDialog> {
                     .toSet()
                     .toList(),
                 remark: remark.text.trim(),
+                newImageBytes: _pickedImageBytes,
+                clearImage: _clearImage,
               ),
             );
           },

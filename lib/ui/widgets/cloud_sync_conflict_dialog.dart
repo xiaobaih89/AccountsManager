@@ -7,6 +7,14 @@ import '../../core/record_merge_conflict.dart';
 
 const _prettyJson = JsonEncoder.withIndent('  ');
 
+Map<String, Object?> _redactImageVaultForDisplay(Map<String, Object?> m) {
+  final o = Map<String, Object?>.from(m);
+  if (o.containsKey('imageVaultEncB64') && o['imageVaultEncB64'] != null) {
+    o['imageVaultEncB64'] = '（图片数据已省略）';
+  }
+  return o;
+}
+
 String _diffFieldSummary(Map<String, Object?>? local, Map<String, Object?>? remote) {
   if (local == null && remote == null) {
     return '两侧均无法解密或数据为空。';
@@ -41,10 +49,10 @@ Future<String?> showCloudSyncConflictDialog(
 ) {
   final localPretty = conflict.existingJson == null
       ? '（本地无法解密）'
-      : _prettyJson.convert(conflict.existingJson!);
+      : _prettyJson.convert(_redactImageVaultForDisplay(conflict.existingJson!));
   final remotePretty = conflict.incomingJson == null
       ? '（云端无法解密或未能拉取）'
-      : _prettyJson.convert(conflict.incomingJson!);
+      : _prettyJson.convert(_redactImageVaultForDisplay(conflict.incomingJson!));
   final summary = _diffFieldSummary(conflict.existingJson, conflict.incomingJson);
 
   return showDialog<String>(
