@@ -228,6 +228,22 @@ class AppState extends ChangeNotifier {
     if (cloudConflictGuids.remove(guid)) notifyListeners();
   }
 
+  /// 拉取本地与云端明文，用于冲突弹窗对比（需已配置 S3）。
+  Future<RecordMergeConflict?> loadCloudConflictComparison(String guid) async {
+    if (!await isS3Configured) return null;
+    final svc = S3SyncService(
+      settings: settings,
+      db: db,
+      crypto: vault.crypto,
+      vault: vault,
+    );
+    try {
+      return await svc.loadConflictComparisonForUi(guid);
+    } catch (_) {
+      return null;
+    }
+  }
+
   Future<void> resolveConflictApplyLocal(String guid) async {
     final svc = S3SyncService(
       settings: settings,

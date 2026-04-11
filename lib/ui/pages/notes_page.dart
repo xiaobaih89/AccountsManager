@@ -3,8 +3,10 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../../app_state.dart';
+import '../../core/record_merge_conflict.dart';
 import '../../core/records.dart';
 import '../time_utils.dart';
+import '../widgets/cloud_sync_conflict_dialog.dart';
 
 class NotesPage extends StatefulWidget {
   const NotesPage({super.key, required this.state});
@@ -64,19 +66,30 @@ class _NotesPageState extends State<NotesPage> {
   }
 
   Future<void> _showConflictDialog(PrivateNote n) async {
-    final choice = await showDialog<String>(
+    showDialog<void>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('云端与本地不一致'),
-        content: Text('笔记：${n.title.isEmpty ? n.guid : n.title}'),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, 'local'), child: const Text('应用本地')),
-          TextButton(onPressed: () => Navigator.pop(ctx, 'remote'), child: const Text('应用云端')),
-          TextButton(onPressed: () => Navigator.pop(ctx, 'both'), child: const Text('保留两者')),
-          TextButton(onPressed: () => Navigator.pop(ctx, 'skip'), child: const Text('暂不处理')),
-        ],
-      ),
+      barrierDismissible: false,
+      builder: (c) => const Center(child: CircularProgressIndicator()),
     );
+    RecordMergeConflict? detail;
+    try {
+      detail = await widget.state.loadCloudConflictComparison(n.guid);
+    } finally {
+      if (mounted) Navigator.of(context).pop();
+    }
+    if (!mounted) return;
+
+    final conflict = detail ??
+        RecordMergeConflict(
+          guid: n.guid,
+          type: 'note',
+          existingUpdatedAt: n.updatedAt,
+          incomingUpdatedAt: 0,
+          existingJson: n.toJson(),
+          incomingJson: null,
+        );
+
+    final choice = await showCloudSyncConflictDialog(context, conflict);
     if (!mounted || choice == null) return;
     try {
       if (choice == 'local') await widget.state.resolveConflictApplyLocal(n.guid);

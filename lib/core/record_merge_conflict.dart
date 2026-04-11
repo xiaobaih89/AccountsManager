@@ -86,7 +86,7 @@ class RecordMergeBulkController {
   }
 }
 
-/// 忽略 [updatedAt] 后比较明文是否一致（[tags] 会排序后比较）。
+/// 忽略 [updatedAt]、[lastUsedAt]、[useCount] 后比较明文是否一致（[tags] 会排序后比较）。
 bool recordContentEqualsIgnoringUpdatedAt(
   Map<String, Object?> a,
   Map<String, Object?> b,
@@ -98,11 +98,58 @@ bool recordContentEqualsIgnoringUpdatedAt(
 }
 
 Map<String, Object?> normalizeRecordForCompare(Map<String, Object?> m) {
-  final o = Map<String, Object?>.from(m)..remove('updatedAt');
+  final o = Map<String, Object?>.from(m)
+    ..remove('updatedAt')
+    ..remove('lastUsedAt')
+    ..remove('useCount');
   final tags = o['tags'];
   if (tags is List) {
     final sorted = tags.map((e) => e.toString()).toList()..sort();
     o['tags'] = sorted;
   }
   return o;
+}
+
+int _asInt(Object? o) => (o as num?)?.toInt() ?? 0;
+
+int? _asIntNull(Object? o) => (o as num?)?.toInt();
+
+/// 账号记录：将 [lastUsedAt]、[useCount] 及 [updatedAt] 取两侧较大值（仅统计类字段不一致时使用）。
+Map<String, Object?> mergeAccountUsageFieldsMax(
+  Map<String, Object?> local,
+  Map<String, Object?> remote,
+) {
+  final t = (local['type'] ?? remote['type'] ?? '').toString();
+  if (t != 'account') {
+    return Map<String, Object?>.from(local);
+  }
+  final out = Map<String, Object?>.from(local);
+
+  final luL = _asIntNull(local['lastUsedAt']);
+  final luR = _asIntNull(remote['lastUsedAt']);
+  final int? mergedLu;
+  if (luL != null && luR != null) {
+    mergedLu = luL > luR ? luL : luR;
+  } else {
+    mergedLu = luL ?? luR;
+  }
+  if (mergedLu != null) {
+    out['lastUsedAt'] = mergedLu;
+  }
+
+  final uc = _asInt(local['useCount']) > _asInt(remote['useCount'])
+      ? _asInt(local['useCount'])
+      : _asInt(remote['useCount']);
+  out['useCount'] = uc;
+
+  final upL = _asInt(local['updatedAt']);
+  final upR = _asInt(remote['updatedAt']);
+  out['updatedAt'] = upL > upR ? upL : upR;
+
+  return out;
+}
+
+/// 明文 JSON 是否完全一致（含时间戳与统计字段）。
+bool plainMapsEqual(Map<String, Object?> a, Map<String, Object?> b) {
+  return const DeepCollectionEquality().equals(a, b);
 }

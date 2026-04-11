@@ -211,6 +211,15 @@ class S3SyncService {
         if (localPlain != null &&
             remotePlain != null &&
             recordContentEqualsIgnoringUpdatedAt(localPlain, remotePlain)) {
+          final merged = mergeAccountUsageFieldsMax(localPlain, remotePlain);
+          if (!plainMapsEqual(merged, localPlain)) {
+            await upsertPlainJsonRow(
+              db: db,
+              crypto: crypto,
+              key: vault.syncKey,
+              jsonMap: merged,
+            );
+          }
           continue;
         }
         if (localPlain != null && remotePlain != null) {
@@ -299,6 +308,19 @@ class S3SyncService {
 
     final sameAsLocal = recordContentEqualsIgnoringUpdatedAt(remotePlain, localPlain);
     if (sameAsLocal) {
+      final merged = mergeAccountUsageFieldsMax(localPlain, remotePlain);
+      if (!plainMapsEqual(merged, localPlain)) {
+        await upsertPlainJsonRow(
+          db: db,
+          crypto: crypto,
+          key: vault.syncKey,
+          jsonMap: merged,
+        );
+        await client.putObject(recordObjectKey(guid), await _encodeWireUpload(db.getRow(guid)!));
+        final newManifest = await _manifestFromLocalRowsWire(db.listAllRows());
+        await client.putObject(_manifestKey, newManifest.toJsonBytes(), contentType: 'application/json');
+        await vault.reloadFromDb();
+      }
       return true;
     }
 
@@ -442,6 +464,44 @@ class S3SyncService {
       accessKeyId: access,
       secretAccessKey: secret,
       usePathStyle: settings.s3UsePathStyle,
+    );
+  }
+
+  /// 只读拉取本地与云端解密后的明文，供冲突弹窗对比（不加同步锁、不写库）。
+  Future<RecordMergeConflict> loadConflictComparisonForUi(String guid) async {
+    final local = db.getRow(guid);
+    if (local == null) {
+      throw StateError('本地无此记录: $guid');
+    }
+    final localPlain = await _tryDecryptLocal(local);
+    Map<String, Object?>? remotePlain;
+    var remoteUpdatedAt = 0;
+    try {
+      final client = await _requireClient();
+      final remoteBytes = await client.getObject(recordObjectKey(guid));
+      if (remoteBytes != null) {
+        final decoded = _RowBytes.decode(remoteBytes);
+        final remoteRow = DbRecordRow(
+          guid: guid,
+          type: decoded.type,
+          updatedAt: decoded.updatedAt,
+          deleted: decoded.deleted,
+          nonce: decoded.nonce,
+          ciphertext: decoded.ciphertext,
+        );
+        remoteUpdatedAt = remoteRow.updatedAt;
+        remotePlain = await _tryDecryptWireOrLegacy(remoteRow);
+      }
+    } catch (_) {
+      remotePlain = null;
+    }
+    return RecordMergeConflict(
+      guid: guid,
+      type: local.type,
+      existingUpdatedAt: local.updatedAt,
+      incomingUpdatedAt: remoteUpdatedAt,
+      existingJson: localPlain,
+      incomingJson: remotePlain,
     );
   }
 
@@ -794,7 +854,17 @@ class S3SyncService {
         if (localPlain != null &&
             remotePlain != null &&
             recordContentEqualsIgnoringUpdatedAt(localPlain, remotePlain)) {
-          await client.putObject(recordObjectKey(guid), await _encodeWireUpload(local));
+          final merged = mergeAccountUsageFieldsMax(localPlain, remotePlain);
+          if (!plainMapsEqual(merged, localPlain)) {
+            await upsertPlainJsonRow(
+              db: db,
+              crypto: crypto,
+              key: vault.syncKey,
+              jsonMap: merged,
+            );
+          }
+          final row = db.getRow(guid)!;
+          await client.putObject(recordObjectKey(guid), await _encodeWireUpload(row));
           continue;
         }
 
