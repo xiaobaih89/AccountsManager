@@ -147,6 +147,37 @@ class _SettingsPageState extends State<SettingsPage> {
             },
           ),
           ListTile(
+            title: const Text('闲置自动锁定'),
+            subtitle: Text(
+              s.autoLockMinutes <= 0
+                  ? '已关闭——解锁后明文会一直留在内存里'
+                  : '当前：闲置 ${s.autoLockMinutes} 分钟后自动锁定',
+            ),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () async {
+              final v = await showDialog<int>(
+                context: context,
+                builder: (_) => _NumberPickerDialog(
+                  title: '闲置自动锁定（分钟）',
+                  initial: s.autoLockMinutes,
+                  candidates: const [0, 1, 5, 15, 30],
+                ),
+              );
+              if (v == null) return;
+              await s.setAutoLockMinutes(v);
+              if (mounted) setState(() {});
+            },
+          ),
+          SwitchListTile(
+            value: s.lockOnBackground,
+            title: const Text('切到后台立即锁定'),
+            subtitle: const Text('Windows 最小化 / Android 切走后需要重新输入主密码'),
+            onChanged: (v) async {
+              await s.setLockOnBackground(v);
+              if (mounted) setState(() {});
+            },
+          ),
+          ListTile(
             title: const Text('修改主密码'),
             subtitle: const Text(
               '重新加密整库。旧库会改名保留为 .bak 文件，不会删除；'
@@ -215,6 +246,15 @@ class _SettingsPageState extends State<SettingsPage> {
             title: 'Endpoint（例如 https://s3.ap-southeast-1.amazonaws.com）',
             value: s.s3Endpoint,
             onSave: s.setS3Endpoint,
+            validate: (v) {
+              final t = v.trim();
+              if (t.isEmpty) return null; // 允许清空
+              if (t.startsWith('http://')) {
+                return '必须使用 https://：http 会明文暴露 AccessKeyId 与请求签名';
+              }
+              if (!t.startsWith('https://')) return '须以 https:// 开头';
+              return null;
+            },
           ),
           _textConfigTile(
             title: 'Region（可留空；留空按 us-east-1 签名；兼容网关填任意占位也可）',
@@ -311,6 +351,7 @@ class _SettingsPageState extends State<SettingsPage> {
     required String title,
     required String value,
     required Future<void> Function(String) onSave,
+    String? Function(String)? validate,
   }) {
     return ListTile(
       title: Text(title),
@@ -322,6 +363,12 @@ class _SettingsPageState extends State<SettingsPage> {
           builder: (_) => _TextDialog(title: title, initial: value),
         );
         if (v == null) return;
+        final problem = validate?.call(v);
+        if (problem != null) {
+          if (!mounted) return;
+          ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(problem)));
+          return;
+        }
         await onSave(v);
         if (mounted) setState(() {});
       },

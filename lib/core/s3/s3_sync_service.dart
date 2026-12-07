@@ -602,8 +602,17 @@ class S3SyncService {
       );
     }
     final endpoint = endpointRaw.trim();
-    if (!endpoint.startsWith('http://') && !endpoint.startsWith('https://')) {
-      buf.writeln('\n错误: Endpoint 须以 http:// 或 https:// 开头。');
+    if (endpoint.startsWith('http://')) {
+      buf.writeln('\n错误: Endpoint 必须使用 https://。http 会明文暴露 AccessKeyId 与请求签名，'
+          '且清单可被中间人篡改。');
+      return S3ConfigurationProbeResult(
+        success: false,
+        clipboardReport: buf.toString(),
+        shortMessage: 'Endpoint 必须使用 https://',
+      );
+    }
+    if (!endpoint.startsWith('https://')) {
+      buf.writeln('\n错误: Endpoint 须以 https:// 开头。');
       return S3ConfigurationProbeResult(
         success: false,
         clipboardReport: buf.toString(),

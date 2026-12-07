@@ -6,6 +6,7 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'core/clipboard_guard.dart';
 import 'core/crypto_service.dart';
 import 'core/db_service.dart';
 import 'core/portable_database.dart';
@@ -150,6 +151,8 @@ class AppState extends ChangeNotifier {
   Future<void> lock() async {
     await _vault?.lock();
     _isUnlocked = false;
+    // 锁定时顺手清掉本应用写进剪贴板的敏感内容（若是我们写的）。
+    await ClipboardGuard.clearIfOurs();
     notifyListeners();
   }
 

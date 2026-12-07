@@ -24,6 +24,8 @@ class SettingsService {
 
   static const _kScreenshotBlock = 'security.block_screenshot';
   static const _kClipboardClearSeconds = 'security.clipboard_clear_seconds';
+  static const _kAutoLockMinutes = 'security.auto_lock_minutes';
+  static const _kLockOnBackground = 'security.lock_on_background';
   static const _kS3Endpoint = 's3.endpoint';
   static const _kS3Region = 's3.region';
   static const _kS3Bucket = 's3.bucket';
@@ -73,6 +75,14 @@ class SettingsService {
   int get clipboardClearSeconds => _prefs.getInt(_k(_kClipboardClearSeconds)) ?? 15;
   Future<void> setClipboardClearSeconds(int seconds) => _prefs.setInt(_k(_kClipboardClearSeconds), seconds);
 
+  /// 闲置多少分钟后自动锁定；0 表示关闭。默认 5 分钟。
+  int get autoLockMinutes => _prefs.getInt(_k(_kAutoLockMinutes)) ?? 5;
+  Future<void> setAutoLockMinutes(int minutes) => _prefs.setInt(_k(_kAutoLockMinutes), minutes);
+
+  /// 切到后台（Windows 最小化 / Android 切走）时是否立即锁定。默认开启。
+  bool get lockOnBackground => _prefs.getBool(_k(_kLockOnBackground)) ?? true;
+  Future<void> setLockOnBackground(bool v) => _prefs.setBool(_k(_kLockOnBackground), v);
+
   String get s3Endpoint => _prefs.getString(_k(_kS3Endpoint)) ?? '';
   Future<void> setS3Endpoint(String v) => _prefs.setString(_k(_kS3Endpoint), v.trim());
 
@@ -113,6 +123,8 @@ class SettingsService {
     final src = SettingsService(_prefs, _secure, fromUserId);
     await setBlockScreenshot(src.blockScreenshot);
     await setClipboardClearSeconds(src.clipboardClearSeconds);
+    await setAutoLockMinutes(src.autoLockMinutes);
+    await setLockOnBackground(src.lockOnBackground);
     await setS3Endpoint(src.s3Endpoint);
     await setS3Region(src.s3Region);
     await setS3Bucket(src.s3Bucket);

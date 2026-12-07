@@ -1,10 +1,11 @@
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
 
 import '../../app_state.dart';
+import '../../core/clipboard_guard.dart';
 import '../../core/password_generator.dart';
 import '../../core/record_merge_conflict.dart';
 import '../../core/records.dart';
@@ -92,15 +93,10 @@ class _AccountsPageState extends State<AccountsPage> {
   }
 
   Future<void> _copy(String label, String text) async {
-    await Clipboard.setData(ClipboardData(text: text));
+    await ClipboardGuard.copySensitive(text);
     final seconds = widget.state.settings.clipboardClearSeconds;
     if (seconds > 0) {
-      Future.delayed(Duration(seconds: seconds), () async {
-        final current = await Clipboard.getData(Clipboard.kTextPlain);
-        if (current?.text == text) {
-          await Clipboard.setData(const ClipboardData(text: ''));
-        }
-      });
+      Future.delayed(Duration(seconds: seconds), ClipboardGuard.clearIfOurs);
     }
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$label 已复制（$seconds 秒后清空）')));

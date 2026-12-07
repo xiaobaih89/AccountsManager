@@ -145,14 +145,24 @@ class S3Client implements S3BlobStore {
         service: AWSService.s3,
       );
 
+  /// 只允许 https。
+  ///
+  /// 走 http 时：载荷虽已是密文，但 `Authorization` 头会暴露 AccessKeyId 与签名，
+  /// 且中间人可以篡改云端清单（伪造/删除条目）。没有理由支持明文传输。
+  void _ensureHttpsEndpoint() {
+    if (endpoint.startsWith('https://')) return;
+    if (endpoint.startsWith('http://')) {
+      throw StateError('S3 Endpoint 必须使用 https://（当前为 http，会明文传输密钥标识与请求签名）');
+    }
+    throw StateError('S3 Endpoint 须以 https:// 开头');
+  }
+
   /// S3 GET：与 AWS SDK 一致使用 UNSIGNED-PAYLOAD（[S3ServiceConfiguration.signPayload] = false）。
   static final _getServiceCfg = S3ServiceConfiguration(signPayload: false);
 
   /// HeadBucket：与 Cherry `HeadBucketCommand` / `checkConnection` 一致（HEAD 桶根，无对象键）。
   Uri _uriHeadBucket() {
-    if (!endpoint.startsWith('http://') && !endpoint.startsWith('https://')) {
-      throw StateError('S3 Endpoint 须以 http:// 或 https:// 开头');
-    }
+    _ensureHttpsEndpoint();
     final forcePath = usePathStyle || !s3EndpointAllowsVirtualHostedStyle(endpoint);
     if (forcePath) {
       return Uri.parse('$endpoint/$bucket');
@@ -167,9 +177,7 @@ class S3Client implements S3BlobStore {
   }
 
   Uri _uriForKey(String key) {
-    if (!endpoint.startsWith('http://') && !endpoint.startsWith('https://')) {
-      throw StateError('S3 Endpoint 须以 http:// 或 https:// 开头');
-    }
+    _ensureHttpsEndpoint();
     final normalizedKey = key.startsWith('/') ? key.substring(1) : key;
     final keySegments = normalizedKey.split('/').where((p) => p.isNotEmpty).toList();
     final objectPath = '/${keySegments.map(Uri.encodeComponent).join('/')}';
@@ -192,9 +200,7 @@ class S3Client implements S3BlobStore {
 
   /// ListObjectsV2：`GET ?list-type=2&prefix=...&max-keys=...`（路径或虚拟主机与 [_uriForKey] 规则一致）。
   Uri _uriListObjectsV2({required String prefix, int maxKeys = 5}) {
-    if (!endpoint.startsWith('http://') && !endpoint.startsWith('https://')) {
-      throw StateError('S3 Endpoint 须以 http:// 或 https:// 开头');
-    }
+    _ensureHttpsEndpoint();
     final query = <String, String>{
       'list-type': '2',
       'prefix': prefix,

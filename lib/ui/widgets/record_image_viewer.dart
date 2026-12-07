@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -7,6 +8,32 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import '../../core/record_image_codec.dart';
+
+/// 临时文件名前缀。启动时据此清理历史残留。
+const String _kTempPrefix = 'accounts_manager_view_';
+
+/// 只保留安全字符，避免把外部来源的 guid 拼进路径/命令行。
+String _safeStem(String guid) => guid.replaceAll(RegExp(r'[^0-9a-zA-Z\-_]'), '_');
+
+/// 清理上次运行遗留的明文配图临时文件。
+///
+/// 查看原图必须先落盘再交给系统查看器/相册，这是无法避免的；能做的是用完即删，
+/// 并在启动时兜底清理，避免明文长期留在 `%TEMP%`。
+Future<void> cleanupStaleImageTemps() async {
+  try {
+    final dir = await getTemporaryDirectory();
+    if (!await dir.exists()) return;
+    await for (final entity in dir.list()) {
+      if (entity is! File) continue;
+      if (!p.basename(entity.path).startsWith(_kTempPrefix)) continue;
+      try {
+        await entity.delete();
+      } catch (_) {/* 被占用则留到下次 */}
+    }
+  } catch (e) {
+    debugPrint('cleanupStaleImageTemps: $e');
+  }
+}
 
 /// 全屏查看解密后的图片；Android 长按尝试保存到 Downloads；Windows 写入临时目录并用系统查看器打开。
 Future<void> showRecordImageViewer(
@@ -32,28 +59,32 @@ class _RecordImageViewerPage extends StatelessWidget {
     if (!Platform.isWindows) return;
     final ext = guessImageExtension(imageBytes);
     final dir = await getTemporaryDirectory();
-    final path = p.join(dir.path, 'accounts_manager_view_$guid$ext');
-    final f = File(path);
-    await f.writeAsBytes(imageBytes, flush: true);
-    await Process.start('cmd', ['/c', 'start', '', f.path], runInShell: true);
+    final file = File(p.join(dir.path, '$_kTempPrefix${_safeStem(guid)}$ext'));
+    await file.writeAsBytes(imageBytes, flush: true);
+    await Process.start('cmd', ['/c', 'start', '', file.path], runInShell: true);
+    // 系统查看器读完后删除；查看器通常已把图片载入内存，2 分钟后删除不影响浏览。
+    Timer(const Duration(minutes: 2), () async {
+      try {
+        if (await file.exists()) await file.delete();
+      } catch (_) {/* ignore */}
+    });
     if (context.mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('已打开：$path')));
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('已用系统程序打开：${file.path}')));
     }
   }
 
   Future<void> _saveToDownloads(BuildContext context) async {
     if (!Platform.isAndroid) return;
+    File? tempFile;
     try {
       await MediaStore.ensureInitialized();
       if (MediaStore.appFolder.isEmpty) {
         MediaStore.appFolder = 'accounts_manager';
       }
       final ext = guessImageExtension(imageBytes);
-      final safeStem = guid.replaceAll(RegExp(r'[^0-9a-zA-Z\-_]'), '_');
-      final fileName = 'accounts_manager_$safeStem$ext';
+      final fileName = 'accounts_manager_${_safeStem(guid)}$ext';
       final tmpDir = await getTemporaryDirectory();
-      final tempPath = p.join(tmpDir.path, fileName);
-      final tempFile = File(tempPath);
+      tempFile = File(p.join(tmpDir.path, fileName));
       await tempFile.writeAsBytes(imageBytes, flush: true);
 
       final media = MediaStore();
@@ -81,6 +112,11 @@ class _RecordImageViewerPage extends StatelessWidget {
       if (context.mounted) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('保存失败：$e')));
       }
+    } finally {
+      // 无论成败都删掉临时明文，只保留相册里的那一份。
+      try {
+        if (tempFile != null && await tempFile.exists()) await tempFile.delete();
+      } catch (_) {/* ignore */}
     }
   }
 
