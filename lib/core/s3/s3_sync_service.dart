@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:cryptography/cryptography.dart';
 import 'package:uuid/uuid.dart';
 
 import '../crypto_service.dart';
@@ -32,6 +33,13 @@ String s3ListProbePrefix(SettingsService settings) {
 bool _s3ProbeListSuccess(S3SignedGetResult r) {
   if (r.hadTransportError) return false;
   return r.statusCode >= 200 && r.statusCode < 300;
+}
+
+/// 诊断报告里只露前 4 位：报告失败时会被自动复制到剪贴板，不该带出完整 AccessKeyId。
+String _maskAccessKey(String ak) {
+  if (ak.isEmpty) return '(空)';
+  if (ak.length <= 4) return '****（共 ${ak.length} 位）';
+  return '${ak.substring(0, 4)}****（共 ${ak.length} 位）';
 }
 
 void _s3ProbeAppendBlock(StringBuffer buf, String title, S3SignedGetResult r) {
@@ -156,7 +164,7 @@ class S3SyncService {
   Future<void> _syncBodyDownloadOnly(S3BlobStore client, Set<String> conflicts) async {
     final localRows = {for (final r in db.listAllRows()) r.guid: r};
     final remoteManifestBytes = await client.getObject(_manifestKey);
-    final remoteManifest = remoteManifestBytes == null ? _Manifest.empty() : _Manifest.fromJsonBytes(remoteManifestBytes);
+    final remoteManifest = remoteManifestBytes == null ? _Manifest.empty() : await _Manifest.decode(remoteManifestBytes, wireKey: vault.wireSyncKey);
 
     final allGuids = <String>{...localRows.keys, ...remoteManifest.items.keys};
     final orderedGuids = allGuids.toList()..sort();
@@ -583,7 +591,7 @@ class S3SyncService {
     );
     buf.writeln('Bucket: $bucket');
     buf.writeln('ListObjectsV2 prefix: $listPrefix');
-    buf.writeln('AccessKeyId: $access');
+    buf.writeln('AccessKeyId: ${_maskAccessKey(access)}');
     buf.writeln('SecretAccessKey: 已填写（${secret.isNotEmpty}），内容略');
     buf.writeln('寻址设置: ${pathStyleSetting ? '路径(Path-Style)' : '虚拟主机(Virtual-Hosted)'}');
     buf.writeln('客户端: aws_signature_v4 + ListObjectsV2 GET + UNSIGNED-PAYLOAD；传输强制 HTTP/1.1');
@@ -863,7 +871,7 @@ class S3SyncService {
 
   Future<void> _uploadManifest(S3BlobStore client, _Manifest manifest) async {
     await _syncAllRecordImagesFromLocal(client);
-    await client.putObject(_manifestKey, manifest.toJsonBytes(), contentType: 'application/json');
+    await client.putObject(_manifestKey, await _Manifest.encode(manifest, vault.wireSyncKey), contentType: 'application/json');
   }
 
   Future<_Manifest> _manifestFromLocalRowsWire(List<DbRecordRow> rows) async {
@@ -926,7 +934,7 @@ class S3SyncService {
   Future<void> _syncBody(S3BlobStore client, RecordMergeConflictResolver onConflict) async {
     final localRows = {for (final r in db.listAllRows()) r.guid: r};
     final remoteManifestBytes = await client.getObject(_manifestKey);
-    final remoteManifest = remoteManifestBytes == null ? _Manifest.empty() : _Manifest.fromJsonBytes(remoteManifestBytes);
+    final remoteManifest = remoteManifestBytes == null ? _Manifest.empty() : await _Manifest.decode(remoteManifestBytes, wireKey: vault.wireSyncKey);
 
     final allGuids = <String>{...localRows.keys, ...remoteManifest.items.keys};
     final orderedGuids = allGuids.toList()..sort();
@@ -1076,36 +1084,76 @@ class _ManifestItem {
         'cipherB64': base64Encode(ciphertext),
       };
 
-  static _ManifestItem fromJson(Map<String, Object?> json) => _ManifestItem(
-        guid: json['guid']!.toString(),
-        type: json['type']!.toString(),
-        updatedAt: (json['updatedAt'] as num).toInt(),
-        deleted: json['deleted'] == true,
-        nonce: base64Decode(json['nonceB64']!.toString()),
-        ciphertext: base64Decode(json['cipherB64']!.toString()),
-      );
+  static _ManifestItem fromJson(Map<String, Object?> json) {
+    final guid = json['guid']!.toString();
+    if (!RegExp(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
+        .hasMatch(guid)) {
+      throw StateError('云端清单包含非法 GUID：$guid');
+    }
+    return _ManifestItem(
+      guid: guid,
+      type: json['type']!.toString(),
+      updatedAt: (json['updatedAt'] as num).toInt(),
+      deleted: json['deleted'] == true,
+      nonce: base64Decode(json['nonceB64']!.toString()),
+      ciphertext: base64Decode(json['cipherB64']!.toString()),
+    );
+  }
 }
 
+/// 云端清单。
+///
+/// 清单里带每条记录的完整密文，本身是明文 JSON——记录内容看不到，但「有几条、
+/// 什么类型、什么时候改的」是可见的。更关键的是旧版**没有任何完整性校验**：
+/// 桶的运维方（或中间人）可以回滚到任意旧版本、静默删除条目，客户端察觉不到。
+/// 这里给 `items` 加 HMAC-SHA256(wireKey)，篡改或回滚都会被发现。
 class _Manifest {
   _Manifest(this.items);
   final Map<String, _ManifestItem> items;
 
+  static const int schemaVersion = 2;
+
   static _Manifest empty() => _Manifest({});
 
-  Uint8List toJsonBytes() {
-    final obj = {
-      'schema': 1,
+  static Future<Uint8List> encode(_Manifest m, SecretKey wireKey) async {
+    final itemsJson = [for (final it in m.items.values) it.toJson()];
+    final mac = await Hmac.sha256().calculateMac(
+      utf8.encode(jsonEncode(itemsJson)),
+      secretKey: wireKey,
+    );
+    final obj = <String, Object?>{
+      'schema': schemaVersion,
       'generatedAt': DateTime.now().toUtc().millisecondsSinceEpoch,
-      'items': [for (final it in items.values) it.toJson()],
+      'mac': base64Encode(mac.bytes),
+      'items': itemsJson,
     };
     return Uint8List.fromList(utf8.encode(jsonEncode(obj)));
   }
 
-  static _Manifest fromJsonBytes(Uint8List bytes) {
+  static Future<_Manifest> decode(Uint8List bytes, {required SecretKey wireKey}) async {
     final decoded = jsonDecode(utf8.decode(bytes)) as Map;
-    final list = (decoded['items'] as List?) ?? const [];
+    final rawItems = (decoded['items'] as List?) ?? const [];
+    final macB64 = decoded['mac'];
+    if (macB64 is! String || macB64.isEmpty) {
+      throw StateError(
+        '云端清单缺少完整性校验（旧版格式），本版本不支持。'
+        '请先删除桶中的 manifest.v1.json，再重新同步。',
+      );
+    }
+
+    final expected = base64Encode(
+      (await Hmac.sha256().calculateMac(
+        utf8.encode(jsonEncode(rawItems)),
+        secretKey: wireKey,
+      ))
+          .bytes,
+    );
+    if (expected != macB64) {
+      throw StateError('云端清单校验失败：内容被篡改或损坏，已停止同步以免覆盖本地数据。');
+    }
+
     final items = <String, _ManifestItem>{};
-    for (final e in list) {
+    for (final e in rawItems) {
       final it = _ManifestItem.fromJson((e as Map).cast<String, Object?>());
       items[it.guid] = it;
     }

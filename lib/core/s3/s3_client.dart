@@ -297,6 +297,7 @@ class S3Client implements S3BlobStore {
     }
   }
 
+  @override
   Future<Uint8List?> getObject(String key) async {
     final uri = _uriForKey(key);
     final req = AWSHttpRequest.get(uri);
@@ -315,6 +316,7 @@ class S3Client implements S3BlobStore {
     return Uint8List.fromList(bytes);
   }
 
+  @override
   Future<void> putObject(String key, Uint8List bytes, {String contentType = 'application/octet-stream'}) async {
     final uri = _uriForKey(key);
     final req = AWSHttpRequest.put(
@@ -334,6 +336,38 @@ class S3Client implements S3BlobStore {
     }
   }
 
+  /// 条件写：仅当对象不存在时写入（`If-None-Match: *`），用于原子抢占同步租约。
+  @override
+  Future<bool> putObjectIfAbsent(
+    String key,
+    Uint8List bytes, {
+    String contentType = 'application/octet-stream',
+  }) async {
+    final uri = _uriForKey(key);
+    final req = AWSHttpRequest.put(
+      uri,
+      body: bytes,
+      headers: {'Content-Type': contentType, 'If-None-Match': '*'},
+    );
+    final signed = await _signer.sign(
+      req,
+      credentialScope: _scope,
+      serviceConfiguration: S3ServiceConfiguration(),
+    );
+    final resp = await _send(signed);
+    if (resp.statusCode == 412) return false; // Precondition Failed：对象已存在
+    if (resp.statusCode >= 200 && resp.statusCode < 300) return true;
+    if (resp.statusCode == 501 || resp.statusCode == 400) {
+      final body = await resp.decodeBody();
+      throw S3ConditionalWriteUnsupported(
+        '当前 S3 网关不支持条件写（HTTP ${resp.statusCode}）：$body',
+      );
+    }
+    final body = await resp.decodeBody();
+    throw StateError('PUT(If-None-Match) $key 失败: HTTP ${resp.statusCode} $body');
+  }
+
+  @override
   Future<void> deleteObject(String key) async {
     final uri = _uriForKey(key);
     final req = AWSHttpRequest.delete(uri);

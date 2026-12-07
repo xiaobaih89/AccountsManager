@@ -59,7 +59,11 @@ class _UnlockPageState extends State<UnlockPage> {
     try {
       await widget.state.unlock(pw);
     } on VaultNotFoundException catch (e) {
-      if (mounted) setState(() => _error = '$e。首次使用请点下方「新建保险库」。');
+      final hint = _vaultCount > 0
+          ? '本机已有 $_vaultCount 个保险库。若这些库是旧版本（v0.0.3d 及更早）创建的，'
+              '本版本无法打开——主密码派生方式已更换，旧数据不兼容。'
+          : '首次使用请点下方「新建保险库」。';
+      if (mounted) setState(() => _error = '$e。$hint');
     } catch (e) {
       if (mounted) setState(() => _error = '解锁失败：$e');
     } finally {

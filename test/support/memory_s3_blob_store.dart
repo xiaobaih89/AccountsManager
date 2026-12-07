@@ -35,6 +35,17 @@ class MemoryS3BlobStore implements S3BlobStore {
   }
 
   @override
+  Future<bool> putObjectIfAbsent(
+    String key,
+    Uint8List bytes, {
+    String contentType = 'application/octet-stream',
+  }) async {
+    if (_objects.containsKey(key)) return false;
+    _objects[key] = Uint8List.fromList(bytes);
+    return true;
+  }
+
+  @override
   Future<void> deleteObject(String key) async {
     _objects.remove(key);
   }

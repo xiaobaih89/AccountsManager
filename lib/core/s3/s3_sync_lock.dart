@@ -1,6 +1,8 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart';
+
 import 's3_blob_store.dart';
 
 /// 远端已有未过期的租约且持有者不是本机本次会话。
@@ -13,6 +15,7 @@ class S3SyncLeaseHeldException implements Exception {
 
 class _LeaseBody {
   _LeaseBody(this.holder, this.untilMs);
+
   final String holder;
   final int untilMs;
 
@@ -46,6 +49,14 @@ Future<void> runWithS3SyncLease({
   }
 }
 
+/// 抢占租约。
+///
+/// 旧实现是「GET 判断 → PUT 写入」，两步之间没有原子性，两台设备可以同时判定
+/// 「没有有效租约」然后都写进去。现在改为条件写（`If-None-Match: *`）：
+/// 只有对象不存在时才写得进去，天然互斥。
+///
+/// 过期租约的接管仍需「读 → 写 → 回读确认」，属于有界的不精确：并发时最多一方
+/// 抢到，另一方在回读时发现持有者不是自己而失败。
 Future<void> _acquireLease(
   S3BlobStore client,
   String lockObjectKey,
@@ -53,19 +64,53 @@ Future<void> _acquireLease(
   int leaseMs,
 ) async {
   final now = DateTime.now().toUtc().millisecondsSinceEpoch;
-  final existing = await client.getObject(lockObjectKey);
-  final parsed = _LeaseBody.tryParse(existing);
+  final payload = Uint8List.fromList(
+    utf8.encode(jsonEncode({'holder': holderId, 'until': now + leaseMs})),
+  );
+
+  try {
+    final acquired = await client.putObjectIfAbsent(
+      lockObjectKey,
+      payload,
+      contentType: 'application/json',
+    );
+    if (acquired) return;
+  } on S3ConditionalWriteUnsupported catch (e) {
+    debugPrint('S3 租约：网关不支持条件写，退化为读后写。$e');
+    await _acquireLeaseBestEffort(client, lockObjectKey, holderId, now, payload);
+    return;
+  }
+
+  final parsed = _LeaseBody.tryParse(await client.getObject(lockObjectKey));
   if (parsed != null && parsed.untilMs > now && parsed.holder != holderId) {
     throw S3SyncLeaseHeldException(
       '其它客户端正在同步（锁至 ${DateTime.fromMillisecondsSinceEpoch(parsed.untilMs, isUtc: true).toIso8601String()} UTC），请稍后重试。',
     );
   }
-  final payload = utf8.encode(jsonEncode({'holder': holderId, 'until': now + leaseMs}));
-  await client.putObject(
-    lockObjectKey,
-    Uint8List.fromList(payload),
-    contentType: 'application/json',
-  );
+
+  // 租约已过期（或本来就是我持有）：接管后回读确认，避免两端同时接管。
+  await client.putObject(lockObjectKey, payload, contentType: 'application/json');
+  final verified = _LeaseBody.tryParse(await client.getObject(lockObjectKey));
+  if (verified == null || verified.holder != holderId) {
+    throw S3SyncLeaseHeldException('其它客户端同时抢占了同步锁，请稍后重试。');
+  }
+}
+
+/// 网关不支持条件写时的退化路径：行为与旧实现一致（GET 判断后 PUT）。
+Future<void> _acquireLeaseBestEffort(
+  S3BlobStore client,
+  String lockObjectKey,
+  String holderId,
+  int now,
+  Uint8List payload,
+) async {
+  final parsed = _LeaseBody.tryParse(await client.getObject(lockObjectKey));
+  if (parsed != null && parsed.untilMs > now && parsed.holder != holderId) {
+    throw S3SyncLeaseHeldException(
+      '其它客户端正在同步（锁至 ${DateTime.fromMillisecondsSinceEpoch(parsed.untilMs, isUtc: true).toIso8601String()} UTC），请稍后重试。',
+    );
+  }
+  await client.putObject(lockObjectKey, payload, contentType: 'application/json');
 }
 
 Future<void> _releaseLease(S3BlobStore client, String lockObjectKey, String holderId) async {
