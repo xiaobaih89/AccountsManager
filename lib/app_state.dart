@@ -156,8 +156,6 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
-  bool get isS3ConfiguredSync => _settings != null;
-
   Future<bool> get isS3Configured async {
     if (_settings == null) return false;
     final s = _settings!;

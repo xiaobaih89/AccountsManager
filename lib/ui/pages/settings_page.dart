@@ -185,6 +185,7 @@ class _SettingsPageState extends State<SettingsPage> {
             ),
             trailing: const Icon(Icons.chevron_right),
             onTap: () async {
+              final messenger = ScaffoldMessenger.of(context);
               final result = await showChangeMasterPasswordDialog(context);
               if (result == null || !mounted) return;
               setState(() => _s3ActionBusy = true);
@@ -193,15 +194,11 @@ class _SettingsPageState extends State<SettingsPage> {
                   currentPassword: result.current,
                   newPassword: result.next,
                 );
-                if (!mounted) return;
-                ScaffoldMessenger.of(context).showSnackBar(
+                messenger.showSnackBar(
                   const SnackBar(content: Text('主密码已修改，数据已用新密钥重新加密')),
                 );
               } catch (e) {
-                if (!mounted) return;
-                ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(content: Text('修改失败：$e')),
-                );
+                messenger.showSnackBar(SnackBar(content: Text('修改失败：$e')));
               } finally {
                 if (mounted) setState(() => _s3ActionBusy = false);
               }

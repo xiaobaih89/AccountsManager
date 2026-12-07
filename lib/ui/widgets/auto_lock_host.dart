@@ -66,7 +66,7 @@ class _AutoLockHostState extends State<AutoLockHost> with WidgetsBindingObserver
     final minutes = widget.state.settings.autoLockMinutes;
     if (minutes <= 0) return; // 关闭闲置锁定
     if (DateTime.now().difference(_lastActivity) >= Duration(minutes: minutes)) {
-      _lock('闲置 ${minutes} 分钟，已自动锁定');
+      _lock('闲置 $minutes 分钟，已自动锁定');
     }
   }
 
