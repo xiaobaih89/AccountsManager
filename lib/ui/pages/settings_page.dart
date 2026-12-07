@@ -11,6 +11,7 @@ import '../../core/s3/s3_sync_lock.dart';
 import '../../core/s3/s3_sync_service.dart';
 import '../widgets/merge_conflict_dialog.dart';
 import '../widgets/obscuring_text_field.dart';
+import '../widgets/password_dialog.dart';
 
 class SettingsPage extends StatefulWidget {
   const SettingsPage({super.key, required this.state});
@@ -146,33 +147,46 @@ class _SettingsPageState extends State<SettingsPage> {
             },
           ),
           ListTile(
-            title: const Text('切换到新 PIN（新账户）'),
+            title: const Text('修改主密码'),
             subtitle: const Text(
-              '将当前可解密数据复制到新 PIN 专属库。若该 PIN 在本机尚无库文件，会同时复制当前 S3 与其他本机设置；若该 PIN 曾在本机使用过，则保留其原有设置。旧 PIN 的本机库与配置将删除。',
+              '重新加密整库。旧库会改名保留为 .bak 文件，不会删除；'
+              '修改后云端对象前缀会随之变化，旧前缀需自行清理。',
             ),
             trailing: const Icon(Icons.chevron_right),
             onTap: () async {
-              final newPin = await showDialog<String>(
-                context: context,
-                builder: (_) => const _PinDialog(title: '输入新 PIN'),
-              );
-              if (newPin == null) return;
-              await widget.state.migrateToNewPin(newPin);
-              if (!context.mounted) return;
-              ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('已切换到新 PIN')));
+              final result = await showChangeMasterPasswordDialog(context);
+              if (result == null || !mounted) return;
+              setState(() => _s3ActionBusy = true);
+              try {
+                await widget.state.changeMasterPassword(
+                  currentPassword: result.current,
+                  newPassword: result.next,
+                );
+                if (!mounted) return;
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(content: Text('主密码已修改，数据已用新密钥重新加密')),
+                );
+              } catch (e) {
+                if (!mounted) return;
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(content: Text('修改失败：$e')),
+                );
+              } finally {
+                if (mounted) setState(() => _s3ActionBusy = false);
+              }
             },
           ),
           const SizedBox(height: 12),
           _sectionTitle('数据库'),
           ListTile(
             title: const Text('导出数据库'),
-            subtitle: const Text('生成可迁移库：固定盐重加密（跨设备需同一 PIN；与本机库用户一致）'),
+            subtitle: const Text('生成可迁移库：用云端密钥加密，跨设备需同一主密码'),
             trailing: const Icon(Icons.save_alt),
             onTap: () => _exportDatabase(context),
           ),
           ListTile(
             title: const Text('导入数据库'),
-            subtitle: const Text('选择可迁移库文件，输入 PIN 后按 GUID 合并写入本机（成功前会尝试备份 .preimport 快照）'),
+            subtitle: const Text('选择可迁移库文件，按 GUID 合并写入本机（成功前会尝试备份 .preimport 快照）'),
             trailing: const Icon(Icons.folder_open),
             onTap: () => _importDatabase(context),
           ),
@@ -315,11 +329,12 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 
   Future<void> _exportDatabase(BuildContext context) async {
-    final pin = await showDialog<String>(
-      context: context,
-      builder: (_) => const _PinDialog(title: '输入 PIN（与解锁相同）'),
+    final pw = await showPasswordConfirmDialog(
+      context,
+      title: '导出可迁移库',
+      description: '请输入当前主密码确认身份。',
     );
-    if (pin == null) return;
+    if (pw == null) return;
     if (!context.mounted) return;
 
     final path = await FilePicker.platform.saveFile(
@@ -328,7 +343,7 @@ class _SettingsPageState extends State<SettingsPage> {
     );
     if (path == null) return;
     try {
-      await widget.state.exportPortableDatabase(path, pin);
+      await widget.state.exportPortableDatabase(path, pw);
       if (!context.mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('已导出可迁移库')));
     } catch (e) {
@@ -345,10 +360,8 @@ class _SettingsPageState extends State<SettingsPage> {
         content: const Text(
           '从「可迁移库」合并记录到本机：相同 GUID 且内容一致（忽略更新时间）会自动跳过。\n'
           '内容不一致时会逐项对比并询问处理方式，也可选择对剩余冲突一键处理。\n\n'
-          '文件须为本应用「导出数据库」生成。\n'
-          '导入前会尝试将当前用户库文件复制为 .preimport 时间戳备份。\n'
-          '导入过程中会暂时锁定，完成后自动用本次输入的 PIN 解锁。\n\n'
-          '可迁移库与当前用户 PIN 需匹配。',
+          '文件须为本应用「导出数据库」生成，且主密码与当前保险库一致。\n'
+          '导入前会尝试将当前用户库文件复制为 .preimport 时间戳备份。',
         ),
         actions: [
           TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('取消')),
@@ -372,16 +385,17 @@ class _SettingsPageState extends State<SettingsPage> {
     }
 
     if (!context.mounted) return;
-    final pin = await showDialog<String>(
-      context: context,
-      builder: (_) => const _PinDialog(title: '输入 PIN（与导出时相同）'),
+    final pw = await showPasswordConfirmDialog(
+      context,
+      title: '导入可迁移库',
+      description: '请输入当前主密码确认身份。',
     );
-    if (pin == null) return;
+    if (pw == null) return;
 
     try {
       await widget.state.importPortableDatabase(
         sourcePath,
-        pin,
+        pw,
         onConflict: (c) => _promptRecordMerge(
           c,
           incomingSideLabel: '导入',
@@ -422,35 +436,6 @@ class _TextDialogState extends State<_TextDialog> {
       actions: [
         TextButton(onPressed: () => Navigator.pop(context), child: const Text('取消')),
         FilledButton(onPressed: () => Navigator.pop(context, ctrl.text.trim()), child: const Text('保存')),
-      ],
-    );
-  }
-}
-
-class _PinDialog extends StatefulWidget {
-  const _PinDialog({required this.title});
-  final String title;
-
-  @override
-  State<_PinDialog> createState() => _PinDialogState();
-}
-
-class _PinDialogState extends State<_PinDialog> {
-  final ctrl = TextEditingController();
-  @override
-  void dispose() {
-    ctrl.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return AlertDialog(
-      title: Text(widget.title),
-      content: ObscuringTextField(controller: ctrl, decoration: const InputDecoration(labelText: 'PIN', border: OutlineInputBorder())),
-      actions: [
-        TextButton(onPressed: () => Navigator.pop(context), child: const Text('取消')),
-        FilledButton(onPressed: () => Navigator.pop(context, ctrl.text), child: const Text('确定')),
       ],
     );
   }

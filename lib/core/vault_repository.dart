@@ -5,55 +5,62 @@ import 'package:uuid/uuid.dart';
 
 import 'crypto_service.dart';
 import 'db_service.dart';
-import 'portable_database.dart';
 import 'record_image_codec.dart';
 import 'record_row_aad.dart';
 import 'records.dart';
+import 'vault_keys.dart';
 
+/// 已解锁保险库：持有密钥与内存中的明文列表。
+///
+/// 密钥来自 [VaultKeys]（由主密码一次派生），本类不参与派生；
+/// 本地行用 [VaultKeys.vaultKey] 加密，云端对象与可迁移库用 [VaultKeys.wireKey]。
 class VaultRepository {
-  VaultRepository({
-    required this.db,
-    required this.crypto,
-  });
+  VaultRepository({required this.db, required VaultKeys keys}) : _keys = keys;
 
   final DbService db;
-  final CryptoService crypto;
+  final CryptoService crypto = const CryptoService();
 
-  SecretKey? _key;
-
-  /// 与 [PortableDatabase.exportSalt]（固定盐 `whosyourdaddy`）一致，用于 S3 上对象与可迁移库互通的加解密。
-  SecretKey? _wireKey;
+  VaultKeys? _keys;
 
   final _uuid = const Uuid();
 
-  bool get isUnlocked => _key != null;
+  bool get isUnlocked => _keys != null;
 
-  SecretKey get syncKey => _requireKey();
+  VaultKeys _requireKeys() {
+    final k = _keys;
+    if (k == null) throw StateError('Vault is locked');
+    return k;
+  }
 
-  /// 云同步 / 与可迁移库相同的 PBKDF2 盐；未解锁时不可用。
-  SecretKey get wireSyncKey => _wireKey ?? (throw StateError('未解锁'));
+  /// 当前用户标识（16 位十六进制）。
+  String get uid => _requireKeys().uid;
+
+  /// 本次会话的完整密钥材料（供可迁移库导入导出复用）。
+  VaultKeys get keys => _requireKeys();
+
+  /// 本地库行加密密钥。
+  SecretKey get syncKey => _requireKeys().vaultKey;
+
+  /// 云端对象 / 可迁移库加密密钥。
+  SecretKey get wireSyncKey => _requireKeys().wireKey;
 
   List<AccountRecord> accounts = [];
   List<PrivateNote> notes = [];
 
-  Future<void> unlockWithPin(String pin) async {
-    _key = await crypto.deriveKeyFromPin(pin);
-    _wireKey = await CryptoService(salt: PortableDatabase.exportSalt).deriveKeyFromPin(pin);
-    await reloadFromDb();
-  }
+  /// 用刚派生的密钥解锁（同一实例可先 [lock] 再重新解锁）。
+  void unlockWith(VaultKeys keys) => _keys = keys;
 
   Future<void> lock() async {
-    _key = null;
-    _wireKey = null;
+    _keys = null;
     accounts = [];
     notes = [];
   }
 
   Future<void> reloadFromDb() async {
-    final key = _key;
     accounts = [];
     notes = [];
-    if (key == null) return;
+    if (_keys == null) return;
+    final key = syncKey;
 
     for (final row in db.listAllRows()) {
       if (row.deleted) continue;
@@ -72,7 +79,7 @@ class VaultRepository {
           accounts.add(AccountRecord.fromJson(jsonMap));
         }
       } catch (_) {
-        // Wrong PIN or corrupted record: ignore (treat as not decryptable).
+        // Wrong key or corrupted record: ignore (treat as not decryptable).
         continue;
       }
     }
@@ -87,7 +94,7 @@ class VaultRepository {
     List<String> tags = const [],
     String remark = '',
   }) async {
-    final key = _requireKey();
+    final key = syncKey;
     final guid = _uuid.v4();
     final updatedAt = DateTime.now().toUtc().millisecondsSinceEpoch;
     final record = AccountRecord(
@@ -118,7 +125,7 @@ class VaultRepository {
   }
 
   Future<void> updateAccount(AccountRecord record) async {
-    final key = _requireKey();
+    final key = syncKey;
     final updatedAt = DateTime.now().toUtc().millisecondsSinceEpoch;
     final updated = record.copyWith(updatedAt: updatedAt);
     await _saveEncrypted(
@@ -135,7 +142,7 @@ class VaultRepository {
   }
 
   Future<void> deleteAccount(String guid) async {
-    final key = _requireKey();
+    final key = syncKey;
     final updatedAt = DateTime.now().toUtc().millisecondsSinceEpoch;
     // Tombstone: keep ciphertext as encrypted empty payload.
     await _saveEncrypted(
@@ -154,7 +161,7 @@ class VaultRepository {
     required String content,
     List<String> tags = const [],
   }) async {
-    final key = _requireKey();
+    final key = syncKey;
     final guid = _uuid.v4();
     final updatedAt = DateTime.now().toUtc().millisecondsSinceEpoch;
     final note = PrivateNote(
@@ -178,7 +185,7 @@ class VaultRepository {
   }
 
   Future<void> updateNote(PrivateNote note) async {
-    final key = _requireKey();
+    final key = syncKey;
     final updatedAt = DateTime.now().toUtc().millisecondsSinceEpoch;
     final updated = note.copyWith(updatedAt: updatedAt);
     await _saveEncrypted(
@@ -195,7 +202,7 @@ class VaultRepository {
   }
 
   Future<void> deleteNote(String guid) async {
-    final key = _requireKey();
+    final key = syncKey;
     final updatedAt = DateTime.now().toUtc().millisecondsSinceEpoch;
     await _saveEncrypted(
       guid: guid,
@@ -221,7 +228,7 @@ class VaultRepository {
   }
 
   Future<void> togglePinnedNote(PrivateNote note) async {
-    final key = _requireKey();
+    final key = syncKey;
     final updatedAt = DateTime.now().toUtc().millisecondsSinceEpoch;
     final updated = note.copyWith(updatedAt: updatedAt, isPinned: !note.isPinned);
     await _saveEncrypted(
@@ -237,23 +244,20 @@ class VaultRepository {
 
   /// 设置账号配图（原始字节）；清除请用 [clearAccountImage]。
   Future<AccountRecord> setAccountImageFromBytes(AccountRecord record, Uint8List rawBytes) async {
-    final key = _requireKey();
-    final wk = wireSyncKey;
-    final wireCrypto = CryptoService(salt: PortableDatabase.exportSalt);
     final vaultB64 = await vaultEncryptImageToBase64(
-      cryptoSvc: crypto,
-      vaultKey: key,
+      vaultKey: syncKey,
       guid: record.guid,
       rawBytes: rawBytes,
     );
     final wireBlob = await wireEncryptImageBytes(
-      wireCrypto: wireCrypto,
-      wireKey: wk,
+      wireKey: wireSyncKey,
       guid: record.guid,
       rawBytes: rawBytes,
     );
-    final md5 = md5HexOfBytes(wireBlob);
-    final updated = record.copyWith(imageVaultEncB64: vaultB64, imageMd5: md5);
+    final updated = record.copyWith(
+      imageVaultEncB64: vaultB64,
+      imageMd5: md5HexOfBytes(wireBlob),
+    );
     await updateAccount(updated);
     return accounts.firstWhere((a) => a.guid == record.guid);
   }
@@ -265,23 +269,20 @@ class VaultRepository {
   }
 
   Future<PrivateNote> setNoteImageFromBytes(PrivateNote note, Uint8List rawBytes) async {
-    final key = _requireKey();
-    final wk = wireSyncKey;
-    final wireCrypto = CryptoService(salt: PortableDatabase.exportSalt);
     final vaultB64 = await vaultEncryptImageToBase64(
-      cryptoSvc: crypto,
-      vaultKey: key,
+      vaultKey: syncKey,
       guid: note.guid,
       rawBytes: rawBytes,
     );
     final wireBlob = await wireEncryptImageBytes(
-      wireCrypto: wireCrypto,
-      wireKey: wk,
+      wireKey: wireSyncKey,
       guid: note.guid,
       rawBytes: rawBytes,
     );
-    final md5 = md5HexOfBytes(wireBlob);
-    final updated = note.copyWith(imageVaultEncB64: vaultB64, imageMd5: md5);
+    final updated = note.copyWith(
+      imageVaultEncB64: vaultB64,
+      imageMd5: md5HexOfBytes(wireBlob),
+    );
     await updateNote(updated);
     return notes.firstWhere((n) => n.guid == note.guid);
   }
@@ -296,7 +297,6 @@ class VaultRepository {
     final b64 = a.imageVaultEncB64;
     if (b64 == null || b64.isEmpty) return null;
     return vaultDecryptImageFromBase64(
-      cryptoSvc: crypto,
       vaultKey: syncKey,
       guid: a.guid,
       imageVaultEncB64: b64,
@@ -307,7 +307,6 @@ class VaultRepository {
     final b64 = n.imageVaultEncB64;
     if (b64 == null || b64.isEmpty) return null;
     return vaultDecryptImageFromBase64(
-      cryptoSvc: crypto,
       vaultKey: syncKey,
       guid: n.guid,
       imageVaultEncB64: b64,
@@ -322,12 +321,11 @@ class VaultRepository {
     required Map<String, Object?> jsonMap,
     required SecretKey key,
   }) async {
-    final nonce = crypto.newNonce();
     final aad = recordRowAad(guid, type, updatedAt);
     final blob = await crypto.encryptJson(
       key: key,
       jsonMap: jsonMap,
-      nonce: nonce,
+      nonce: crypto.newNonce(),
       aad: aad,
     );
     db.upsertRow(
@@ -339,12 +337,4 @@ class VaultRepository {
       ciphertext: blob.ciphertext,
     );
   }
-
-  SecretKey _requireKey() {
-    final key = _key;
-    if (key == null) throw StateError('Vault is locked');
-    return key;
-  }
-
 }
-

@@ -1,90 +1,83 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
-import 'package:cryptography/cryptography.dart';
 import 'package:crypto/crypto.dart' as crypto;
+import 'package:cryptography/cryptography.dart';
 
 import 'crypto_service.dart';
+
+const CryptoService _crypto = CryptoService();
 
 List<int> aadVaultImage(String guid) => utf8.encode('vaultimg:$guid');
 List<int> aadWireImage(String guid) => utf8.encode('wireimg:$guid');
 
-/// 原始图片字节 → 保险库存储 Base64（nonce+ciphertext 拼接后 Base64）。
+/// 原始图片字节 → 保险库存储 Base64（nonce + ciphertext 拼接后 Base64）。
 Future<String> vaultEncryptImageToBase64({
-  required CryptoService cryptoSvc,
   required SecretKey vaultKey,
   required String guid,
   required Uint8List rawBytes,
 }) async {
-  final nonce = cryptoSvc.newNonce();
-  final blob = await cryptoSvc.encryptBytes(
+  final blob = await _crypto.encryptBytes(
     key: vaultKey,
     plain: rawBytes,
-    nonce: nonce,
+    nonce: _crypto.newNonce(),
     aad: aadVaultImage(guid),
   );
-  final combined = Uint8List(blob.nonce.length + blob.ciphertext.length)
-    ..setAll(0, blob.nonce)
-    ..setAll(blob.nonce.length, blob.ciphertext);
-  return base64Encode(combined);
+  return base64Encode(_concatNonceAndBody(blob));
 }
 
 Future<Uint8List> vaultDecryptImageFromBase64({
-  required CryptoService cryptoSvc,
   required SecretKey vaultKey,
   required String guid,
   required String imageVaultEncB64,
-}) async {
+}) {
   final combined = base64Decode(imageVaultEncB64);
   if (combined.length < 13) {
     throw StateError('invalid image blob');
   }
-  final nonce = combined.sublist(0, 12);
-  final ct = combined.sublist(12);
-  return cryptoSvc.decryptBytes(
+  return _crypto.decryptBytes(
     key: vaultKey,
-    nonce: nonce,
-    ciphertext: ct,
+    nonce: combined.sublist(0, 12),
+    ciphertext: combined.sublist(12),
     aad: aadVaultImage(guid),
   );
 }
 
 /// Wire 加密后的对象字节（用于上传 S3 与 MD5），与 [wireDecryptImageBytes] 对应。
 Future<Uint8List> wireEncryptImageBytes({
-  required CryptoService wireCrypto,
   required SecretKey wireKey,
   required String guid,
   required Uint8List rawBytes,
 }) async {
-  final nonce = wireCrypto.newNonce();
-  final blob = await wireCrypto.encryptBytes(
+  final blob = await _crypto.encryptBytes(
     key: wireKey,
     plain: rawBytes,
-    nonce: nonce,
+    nonce: _crypto.newNonce(),
     aad: aadWireImage(guid),
   );
-  return Uint8List(blob.nonce.length + blob.ciphertext.length)
-    ..setAll(0, blob.nonce)
-    ..setAll(blob.nonce.length, blob.ciphertext);
+  return _concatNonceAndBody(blob);
 }
 
 Future<Uint8List> wireDecryptImageBytes({
-  required CryptoService wireCrypto,
   required SecretKey wireKey,
   required String guid,
   required Uint8List wireBlob,
-}) async {
+}) {
   if (wireBlob.length < 13) {
     throw StateError('invalid wire image');
   }
-  final nonce = wireBlob.sublist(0, 12);
-  final ct = wireBlob.sublist(12);
-  return wireCrypto.decryptBytes(
+  return _crypto.decryptBytes(
     key: wireKey,
-    nonce: nonce,
-    ciphertext: ct,
+    nonce: wireBlob.sublist(0, 12),
+    ciphertext: wireBlob.sublist(12),
     aad: aadWireImage(guid),
   );
+}
+
+Uint8List _concatNonceAndBody(EncryptedBlob blob) {
+  return Uint8List(blob.nonce.length + blob.ciphertext.length)
+    ..setAll(0, blob.nonce)
+    ..setAll(blob.nonce.length, blob.ciphertext);
 }
 
 String md5HexOfBytes(List<int> bytes) {

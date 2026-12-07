@@ -4,32 +4,21 @@ import 'dart:typed_data';
 
 import 'package:cryptography/cryptography.dart';
 
+/// AES-256-GCM 封装（JSON / 任意字节）。
+///
+/// 本类**不持有密钥，也不做密钥派生**——密钥来自 [VaultKeys]，派生过程与
+/// 密码校验绑定在一起，避免再出现「校验密码比解密便宜」的旁路。
+///
+/// 存储格式：nonce 与密文分开存；密文为 `cipherText || mac(16B)`。
 class CryptoService {
-  CryptoService({
-    required this.salt,
-  });
+  const CryptoService();
 
-  final Uint8List salt;
+  static const int _nonceBytes = 12; // AES-GCM 标准 nonce 长度
+  static const int _macBytes = 16;
 
-  static const int _pbkdf2Iterations = 210000;
-  static const int _keyBytes = 32;
-  static const int _nonceBytes = 12; // AES-GCM standard
+  static final Cipher _cipher = AesGcm.with256bits();
 
-  final Cipher _cipher = AesGcm.with256bits();
-
-  Future<SecretKey> deriveKeyFromPin(String pin) async {
-    final kdf = Pbkdf2(
-      macAlgorithm: Hmac.sha256(),
-      iterations: _pbkdf2Iterations,
-      bits: _keyBytes * 8,
-    );
-
-    return kdf.deriveKey(
-      secretKey: SecretKey(utf8.encode(pin)),
-      nonce: salt,
-    );
-  }
-
+  /// 生成 12 字节随机 nonce（每次加密都必须是新的）。
   Uint8List newNonce() {
     final rnd = Random.secure();
     final bytes = Uint8List(_nonceBytes);
@@ -44,19 +33,13 @@ class CryptoService {
     required Map<String, Object?> jsonMap,
     required Uint8List nonce,
     required List<int> aad,
-  }) async {
-    final plain = utf8.encode(jsonEncode(jsonMap));
-    final secretBox = await _cipher.encrypt(
-      plain,
-      secretKey: key,
+  }) {
+    return encryptBytes(
+      key: key,
+      plain: Uint8List.fromList(utf8.encode(jsonEncode(jsonMap))),
       nonce: nonce,
       aad: aad,
     );
-    // Store nonce separately; ciphertext stores cipherText || mac.bytes
-    final combined = Uint8List(secretBox.cipherText.length + secretBox.mac.bytes.length)
-      ..setAll(0, secretBox.cipherText)
-      ..setAll(secretBox.cipherText.length, secretBox.mac.bytes);
-    return EncryptedBlob(nonce: Uint8List.fromList(secretBox.nonce), ciphertext: combined);
   }
 
   Future<Map<String, Object?>> decryptJson({
@@ -65,20 +48,10 @@ class CryptoService {
     required Uint8List ciphertext,
     required List<int> aad,
   }) async {
-    if (ciphertext.length < 16) {
-      throw StateError('Ciphertext too short');
-    }
-    final macBytes = ciphertext.sublist(ciphertext.length - 16);
-    final cipherTextBytes = ciphertext.sublist(0, ciphertext.length - 16);
-    final secretBox = SecretBox(
-      cipherTextBytes,
+    final clearBytes = await decryptBytes(
+      key: key,
       nonce: nonce,
-      mac: Mac(macBytes),
-    );
-
-    final clearBytes = await _cipher.decrypt(
-      secretBox,
-      secretKey: key,
+      ciphertext: ciphertext,
       aad: aad,
     );
     final decoded = jsonDecode(utf8.decode(clearBytes));
@@ -98,10 +71,10 @@ class CryptoService {
       nonce: nonce,
       aad: aad,
     );
-    final combined = Uint8List(secretBox.cipherText.length + secretBox.mac.bytes.length)
-      ..setAll(0, secretBox.cipherText)
-      ..setAll(secretBox.cipherText.length, secretBox.mac.bytes);
-    return EncryptedBlob(nonce: Uint8List.fromList(secretBox.nonce), ciphertext: combined);
+    return EncryptedBlob(
+      nonce: Uint8List.fromList(secretBox.nonce),
+      ciphertext: _combine(secretBox),
+    );
   }
 
   Future<Uint8List> decryptBytes({
@@ -110,19 +83,26 @@ class CryptoService {
     required Uint8List ciphertext,
     required List<int> aad,
   }) async {
-    if (ciphertext.length < 16) {
+    if (ciphertext.length < _macBytes) {
       throw StateError('Ciphertext too short');
     }
-    final macBytes = ciphertext.sublist(ciphertext.length - 16);
-    final cipherTextBytes = ciphertext.sublist(0, ciphertext.length - 16);
+    final split = ciphertext.length - _macBytes;
     final secretBox = SecretBox(
-      cipherTextBytes,
+      Uint8List.sublistView(ciphertext, 0, split),
       nonce: nonce,
-      mac: Mac(macBytes),
+      mac: Mac(Uint8List.sublistView(ciphertext, split)),
     );
     return Uint8List.fromList(
       await _cipher.decrypt(secretBox, secretKey: key, aad: aad),
     );
+  }
+
+  static Uint8List _combine(SecretBox box) {
+    final ct = box.cipherText;
+    final mac = box.mac.bytes;
+    return Uint8List(ct.length + mac.length)
+      ..setAll(0, ct)
+      ..setAll(ct.length, mac);
   }
 }
 

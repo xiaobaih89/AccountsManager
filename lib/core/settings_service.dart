@@ -1,20 +1,16 @@
-import 'dart:typed_data';
-
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-import 'portable_database.dart';
-
-/// 按 PIN 派生的 [userId]（16 位十六进制）隔离配置与安全存储键；本机 PBKDF2 盐与可迁移库一致（[PortableDatabase.exportSalt]）。
+/// 按主密码派生的 [userId]（16 位十六进制）隔离配置与安全存储键。
+///
+/// 注意：本类**不参与密钥派生**。密钥（含本地库与云端两把）统一由
+/// `VaultKeys.derive` 从主密码派生，见 `vault_keys.dart`。
 class SettingsService {
   SettingsService(this._prefs, this._secure, this._userId);
 
   final SharedPreferences _prefs;
   final FlutterSecureStorage _secure;
   final String _userId;
-
-  /// 与可迁移库相同的固定盐 `whosyourdaddy`。
-  static Uint8List get fixedLocalSalt => PortableDatabase.exportSalt;
 
   static Future<SettingsService> loadForUser(
     SharedPreferences prefs,
@@ -70,11 +66,6 @@ class SettingsService {
     }
     return s.isEmpty ? 'accounts_manager' : s;
   }
-
-  Uint8List get localPbkdf2Salt => fixedLocalSalt;
-
-  @Deprecated('使用 fixedLocalSalt / localPbkdf2Salt')
-  Uint8List getOrCreateSalt() => fixedLocalSalt;
 
   bool get blockScreenshot => _prefs.getBool(_k(_kScreenshotBlock)) ?? false;
   Future<void> setBlockScreenshot(bool v) => _prefs.setBool(_k(_kScreenshotBlock), v);

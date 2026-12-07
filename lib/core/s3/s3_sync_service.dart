@@ -7,7 +7,6 @@ import 'package:uuid/uuid.dart';
 import '../crypto_service.dart';
 import '../db_service.dart';
 import '../record_merge_conflict.dart';
-import '../portable_database.dart';
 import '../record_image_codec.dart';
 import '../record_merge_storage.dart';
 import '../record_plaintext_wire.dart';
@@ -97,9 +96,6 @@ class S3SyncService {
   final S3BlobStore? blobStoreOverride;
 
   static final _syncSerial = _S3SyncSerialExecutor();
-
-  /// 与可迁移库、S3 对象一致的 PBKDF2 盐（`whosyourdaddy`）。
-  static final CryptoService _wireCrypto = CryptoService(salt: PortableDatabase.exportSalt);
 
   static Future<T> _runExclusive<T>(Future<T> Function() fn) => _syncSerial.run(fn);
 
@@ -211,7 +207,7 @@ class S3SyncService {
         );
 
         final localPlain = await _tryDecryptLocal(local);
-        final remotePlain = await _tryDecryptWireOrLegacy(remoteRow);
+        final remotePlain = await _tryDecryptWire(remoteRow);
 
         if (localPlain != null &&
             remotePlain != null &&
@@ -308,7 +304,7 @@ class S3SyncService {
       nonce: decoded.nonce,
       ciphertext: decoded.ciphertext,
     );
-    final remotePlain = await _tryDecryptWireOrLegacy(remoteRow);
+    final remotePlain = await _tryDecryptWire(remoteRow);
     if (remotePlain == null) return false;
 
     final sameAsLocal = recordContentEqualsIgnoringUpdatedAt(remotePlain, localPlain);
@@ -433,7 +429,7 @@ class S3SyncService {
           nonce: decoded.nonce,
           ciphertext: decoded.ciphertext,
         );
-        final remotePlain = await _tryDecryptWireOrLegacy(remoteRow);
+        final remotePlain = await _tryDecryptWire(remoteRow);
         if (remotePlain == null) {
           throw StateError('无法解密云端记录');
         }
@@ -444,13 +440,11 @@ class S3SyncService {
         final imgBytes = await client.getObject(recordImageObjectKey(guid));
         if (imgBytes != null) {
           final raw = await wireDecryptImageBytes(
-            wireCrypto: _wireCrypto,
             wireKey: vault.wireSyncKey,
             guid: guid,
             wireBlob: imgBytes,
           );
           final newWire = await wireEncryptImageBytes(
-            wireCrypto: _wireCrypto,
             wireKey: vault.wireSyncKey,
             guid: newGuid,
             rawBytes: raw,
@@ -458,7 +452,6 @@ class S3SyncService {
           await client.putObject(recordImageObjectKey(newGuid), newWire);
           copy[kImageMd5Key] = md5HexOfBytes(newWire);
           copy[kImageVaultEncB64Key] = await vaultEncryptImageToBase64(
-            cryptoSvc: crypto,
             vaultKey: vault.syncKey,
             guid: newGuid,
             rawBytes: raw,
@@ -518,7 +511,7 @@ class S3SyncService {
           ciphertext: decoded.ciphertext,
         );
         remoteUpdatedAt = remoteRow.updatedAt;
-        remotePlain = await _tryDecryptWireOrLegacy(remoteRow);
+        remotePlain = await _tryDecryptWire(remoteRow);
       }
     } catch (_) {
       remotePlain = null;
@@ -553,13 +546,11 @@ class S3SyncService {
     if (imgBytes == null) return;
 
     final raw = await wireDecryptImageBytes(
-      wireCrypto: _wireCrypto,
       wireKey: vault.wireSyncKey,
       guid: guid,
       wireBlob: imgBytes,
     );
     final vaultB64 = await vaultEncryptImageToBase64(
-      cryptoSvc: crypto,
       vaultKey: vault.syncKey,
       guid: guid,
       rawBytes: raw,
@@ -710,7 +701,7 @@ class S3SyncService {
     );
   }
 
-  /// 本机库行：本地随机盐派生的密钥。
+  /// 本机库行：用 [VaultKeys.vaultKey] 解密。
   Future<Map<String, Object?>?> _tryDecryptLocal(DbRecordRow row) async {
     final aad = recordRowAad(row.guid, row.type, row.updatedAt);
     try {
@@ -725,20 +716,15 @@ class S3SyncService {
     }
   }
 
-  /// S3 上对象：优先按固定盐（与可迁移库一致）解密；失败则按旧版「与本地相同密钥」解密（兼容升级前已上传数据）。
-  Future<Map<String, Object?>?> _tryDecryptWireOrLegacy(DbRecordRow row) async {
+  /// S3 上对象：用 [VaultKeys.wireKey] 解密。
+  ///
+  /// 不再回退到本地库密钥：两者现在是不同的密钥，回退会破坏密钥分离
+  /// （本 fork 不兼容上游已上传的数据，见 README「不兼容旧数据」）。
+  Future<Map<String, Object?>?> _tryDecryptWire(DbRecordRow row) async {
     final aad = recordRowAad(row.guid, row.type, row.updatedAt);
     try {
-      return await _wireCrypto.decryptJson(
-        key: vault.wireSyncKey,
-        nonce: row.nonce,
-        ciphertext: row.ciphertext,
-        aad: aad,
-      );
-    } catch (_) {}
-    try {
       return await crypto.decryptJson(
-        key: vault.syncKey,
+        key: vault.wireSyncKey,
         nonce: row.nonce,
         ciphertext: row.ciphertext,
         aad: aad,
@@ -765,10 +751,10 @@ class S3SyncService {
   ) async {
     final aad = recordRowAad(local.guid, local.type, local.updatedAt);
     final wirePlain = stripVaultImageForWire(localPlain);
-    final blob = await _wireCrypto.encryptJson(
+    final blob = await crypto.encryptJson(
       key: vault.wireSyncKey,
       jsonMap: wirePlain,
-      nonce: _wireCrypto.newNonce(),
+      nonce: crypto.newNonce(),
       aad: aad,
     );
     return DbRecordRow(
@@ -783,7 +769,7 @@ class S3SyncService {
 
   /// 将 S3 上的 wire/旧版密文转为本机库可存格式。
   Future<DbRecordRow> _remoteRowToLocalRow(DbRecordRow remote) async {
-    final plain = await _tryDecryptWireOrLegacy(remote);
+    final plain = await _tryDecryptWire(remote);
     if (plain == null) {
       throw StateError('无法解密远端记录: ${remote.guid}');
     }
@@ -822,13 +808,11 @@ class S3SyncService {
     final imgKey = recordImageObjectKey(guid);
     if (vaultB64 != null && vaultB64.isNotEmpty) {
       final raw = await vaultDecryptImageFromBase64(
-        cryptoSvc: crypto,
         vaultKey: vault.syncKey,
         guid: guid,
         imageVaultEncB64: vaultB64,
       );
       final wireBlob = await wireEncryptImageBytes(
-        wireCrypto: _wireCrypto,
         wireKey: vault.wireSyncKey,
         guid: guid,
         rawBytes: raw,
@@ -987,7 +971,7 @@ class S3SyncService {
         );
 
         final localPlain = await _tryDecryptLocal(local);
-        final remotePlain = await _tryDecryptWireOrLegacy(remoteRow);
+        final remotePlain = await _tryDecryptWire(remoteRow);
 
         if (localPlain != null &&
             remotePlain != null &&

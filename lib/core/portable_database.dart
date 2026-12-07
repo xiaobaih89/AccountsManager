@@ -1,4 +1,3 @@
-import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -13,26 +12,26 @@ import 'db_service.dart';
 import 'record_merge_conflict.dart';
 import 'record_merge_storage.dart';
 import 'record_row_aad.dart';
+import 'vault_keys.dart';
 
 enum _ImportOp { skip, insert, overwrite, keepBothCopy }
 
-/// 可迁移导出库：使用固定 PBKDF2 盐重新加密每条记录，便于跨设备用同一 PIN 解密。
+/// 可迁移导出库。
+///
+/// 导出文件用 [VaultKeys.wireKey] 加密（与云端同一把密钥），因此跨设备恢复只需
+/// 同一个主密码——主密码派生出的 uid 相同，本地库路径也相同。
+/// 本机库侧一律使用 [VaultKeys.vaultKey]，两侧密钥不同，互不替代。
 abstract final class PortableDatabase {
-  static Uint8List get exportSalt => Uint8List.fromList(utf8.encode('whosyourdaddy'));
+  static const CryptoService _crypto = CryptoService();
 
   static Future<void> exportToPath({
     required DbService mainDb,
-    required CryptoService localCrypto,
-    required String pin,
+    required VaultKeys keys,
     required String destinationPath,
   }) async {
-    final localKey = await localCrypto.deriveKeyFromPin(pin);
-    if (!await _localKeyDecryptsAnyRow(mainDb, localCrypto, localKey)) {
-      throw StateError('PIN 不正确或无法解密当前库');
+    if (!await _keyDecryptsAnyRow(mainDb, keys.vaultKey)) {
+      throw StateError('主密码不正确或无法解密当前库');
     }
-
-    final portableCrypto = CryptoService(salt: exportSalt);
-    final portableKey = await portableCrypto.deriveKeyFromPin(pin);
 
     final tmpDir = await getTemporaryDirectory();
     final tmpPath = p.join(
@@ -47,8 +46,8 @@ abstract final class PortableDatabase {
         final aad = recordRowAad(row.guid, row.type, row.updatedAt);
         late final Map<String, Object?> jsonMap;
         try {
-          jsonMap = await localCrypto.decryptJson(
-            key: localKey,
+          jsonMap = await _crypto.decryptJson(
+            key: keys.vaultKey,
             nonce: row.nonce,
             ciphertext: row.ciphertext,
             aad: aad,
@@ -56,10 +55,10 @@ abstract final class PortableDatabase {
         } catch (_) {
           continue;
         }
-        final blob = await portableCrypto.encryptJson(
-          key: portableKey,
+        final blob = await _crypto.encryptJson(
+          key: keys.wireKey,
           jsonMap: jsonMap,
-          nonce: portableCrypto.newNonce(),
+          nonce: _crypto.newNonce(),
           aad: aad,
         );
         out.execute(
@@ -86,11 +85,10 @@ ON CONFLICT(guid) DO UPDATE SET
     } catch (_) {/* ignore */}
   }
 
-  /// 用固定盐 + PIN 解密导入文件，再按 GUID 合并写入当前库（相同内容跳过；冲突走 [onConflict]）。
+  /// 用 [keys] 解密导入文件，再按 GUID 合并写入当前库（相同内容跳过；冲突走 [onConflict]）。
   static Future<void> importFromPath({
     required DbService mainDb,
-    required CryptoService localCrypto,
-    required String pin,
+    required VaultKeys keys,
     required String sourcePath,
     required RecordMergeConflictResolver onConflict,
   }) async {
@@ -98,9 +96,6 @@ ON CONFLICT(guid) DO UPDATE SET
     if (!await src.exists()) {
       throw StateError('文件不存在');
     }
-
-    final portableCrypto = CryptoService(salt: exportSalt);
-    final portableKey = await portableCrypto.deriveKeyFromPin(pin);
 
     final importDb = sqlite3.open(sourcePath, mode: OpenMode.readOnly);
     try {
@@ -111,32 +106,13 @@ ON CONFLICT(guid) DO UPDATE SET
         throw StateError('导入文件中没有记录');
       }
 
-      var canDecrypt = false;
-      for (final row in rs) {
-        final r = _rowFromSql(row);
-        final aad = recordRowAad(r.guid, r.type, r.updatedAt);
-        try {
-          await portableCrypto.decryptJson(
-            key: portableKey,
-            nonce: r.nonce,
-            ciphertext: r.ciphertext,
-            aad: aad,
-          );
-          canDecrypt = true;
-          break;
-        } catch (_) {}
-      }
-      if (!canDecrypt) {
-        throw StateError('PIN 不正确或文件不是本应用生成的可迁移库');
-      }
-
       final importDecrypted = <String, Map<String, Object?>>{};
       for (final row in rs) {
         final r = _rowFromSql(row);
         final aad = recordRowAad(r.guid, r.type, r.updatedAt);
         try {
-          importDecrypted[r.guid] = await portableCrypto.decryptJson(
-            key: portableKey,
+          importDecrypted[r.guid] = await _crypto.decryptJson(
+            key: keys.wireKey,
             nonce: r.nonce,
             ciphertext: r.ciphertext,
             aad: aad,
@@ -144,16 +120,15 @@ ON CONFLICT(guid) DO UPDATE SET
         } catch (_) {}
       }
       if (importDecrypted.isEmpty) {
-        throw StateError('未能解密导入文件中的任何记录');
+        throw StateError('主密码不正确或文件不是本应用生成的可迁移库');
       }
 
-      final localKey = await localCrypto.deriveKeyFromPin(pin);
       final localPlain = <String, Map<String, Object?>>{};
       for (final row in mainDb.listAllRows()) {
         final aad = recordRowAad(row.guid, row.type, row.updatedAt);
         try {
-          localPlain[row.guid] = await localCrypto.decryptJson(
-            key: localKey,
+          localPlain[row.guid] = await _crypto.decryptJson(
+            key: keys.vaultKey,
             nonce: row.nonce,
             ciphertext: row.ciphertext,
             aad: aad,
@@ -230,8 +205,8 @@ ON CONFLICT(guid) DO UPDATE SET
             case _ImportOp.overwrite:
               await upsertPlainJsonRow(
                 db: mainDb,
-                crypto: localCrypto,
-                key: localKey,
+                crypto: _crypto,
+                key: keys.vaultKey,
                 jsonMap: rawImport,
               );
               break;
@@ -241,8 +216,8 @@ ON CONFLICT(guid) DO UPDATE SET
               copy['updatedAt'] = DateTime.now().toUtc().millisecondsSinceEpoch;
               await upsertPlainJsonRow(
                 db: mainDb,
-                crypto: localCrypto,
-                key: localKey,
+                crypto: _crypto,
+                key: keys.vaultKey,
                 jsonMap: copy,
               );
               break;
@@ -286,18 +261,14 @@ CREATE TABLE IF NOT EXISTS records (
     );
   }
 
-  static Future<bool> _localKeyDecryptsAnyRow(
-    DbService mainDb,
-    CryptoService localCrypto,
-    SecretKey localKey,
-  ) async {
+  static Future<bool> _keyDecryptsAnyRow(DbService mainDb, SecretKey key) async {
     final rows = mainDb.listAllRows();
     if (rows.isEmpty) return true;
     for (final row in rows) {
       final aad = recordRowAad(row.guid, row.type, row.updatedAt);
       try {
-        await localCrypto.decryptJson(
-          key: localKey,
+        await _crypto.decryptJson(
+          key: key,
           nonce: row.nonce,
           ciphertext: row.ciphertext,
           aad: aad,

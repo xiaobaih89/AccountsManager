@@ -16,14 +16,35 @@ import 'core/security_service.dart';
 import 'core/settings_service.dart';
 import 'core/s3/s3_sync_lock.dart';
 import 'core/s3/s3_sync_service.dart';
-import 'core/user_identity.dart';
+import 'core/vault_keys.dart';
 import 'core/vault_repository.dart';
 
+/// 主密码下没有对应保险库（输错密码、或从未创建）。
+class VaultNotFoundException implements Exception {
+  const VaultNotFoundException();
+  @override
+  String toString() => '主密码不正确，或该主密码下还没有保险库';
+}
+
+/// 该主密码下已经有保险库（创建时不该走到这里）。
+class VaultAlreadyExistsException implements Exception {
+  const VaultAlreadyExistsException();
+  @override
+  String toString() => '该主密码下已存在保险库，请直接解锁';
+}
+
+/// 应用状态。
+///
+/// 关键约束：**解锁绝不新建库**。旧实现里任何密码都会算出 uid 并打开/新建一个
+/// 库文件，导致输错密码时用户看到一个空库并以为数据丢了。现在解锁若找不到
+/// 库文件就抛 [VaultNotFoundException]，新建必须显式走 [createVault]。
 class AppState extends ChangeNotifier {
   AppState._(this._prefs, this._secure);
 
   final SharedPreferences _prefs;
   final FlutterSecureStorage _secure;
+
+  static const CryptoService _crypto = CryptoService();
 
   String? _userId;
   SettingsService? _settings;
@@ -58,6 +79,19 @@ class AppState extends ChangeNotifier {
     return p.join(dir.path, 'accounts_$uid.db');
   }
 
+  /// 本机已存在的保险库 uid 列表（用于提示「已有保险库，请直接解锁」）。
+  Future<List<String>> listLocalVaultUids() async {
+    final dir = await getApplicationSupportDirectory();
+    if (!await dir.exists()) return const [];
+    final re = RegExp(r'^accounts_([0-9a-f]{16})\.db$');
+    final out = <String>[];
+    await for (final entity in dir.list()) {
+      final m = re.firstMatch(p.basename(entity.path));
+      if (m != null) out.add(m.group(1)!);
+    }
+    return out;
+  }
+
   Future<void> _disposeFullSession() async {
     await _vault?.lock();
     _db?.close();
@@ -69,42 +103,21 @@ class AppState extends ChangeNotifier {
     _isUnlocked = false;
   }
 
-  Future<bool> get isS3Configured async {
-    if (_settings == null) return false;
-    final s = _settings!;
-    if (s.s3Endpoint.isEmpty || s.s3Bucket.isEmpty) return false;
-    final ak = await s.getS3AccessKey();
-    final sk = await s.getS3SecretKey();
-    return ak.isNotEmpty && sk.isNotEmpty;
-  }
+  /// 用已派生的密钥打开（或新建）保险库并进入会话。
+  Future<void> _attach(VaultKeys keys) async {
+    await _disposeFullSession();
 
-  /// 输入 PIN：同一用户则仅解锁保险库；否则关闭旧会话并以新用户打开库文件。
-  Future<void> unlock(String pin) async {
-    final uid = userIdFromPin(pin);
-    if (_db != null && _settings != null && _vault != null) {
-      if (_userId == uid) {
-        await _vault!.unlockWithPin(pin);
-        _isUnlocked = true;
-        await SecurityService.applyScreenshotProtection(_settings!.blockScreenshot);
-        notifyListeners();
-        return;
-      }
-      await _disposeFullSession();
-    }
-
-    final settings = await SettingsService.loadForUser(_prefs, _secure, uid);
+    final settings = await SettingsService.loadForUser(_prefs, _secure, keys.uid);
     if (!settings.hasUserS3FolderBaseKey) {
       await settings.setS3FolderBase('accounts_manager');
     }
 
-    final userDbPath = await _databasePathForUser(uid);
-    final db = DbService(databaseFilePathOverride: userDbPath);
+    final db = DbService(databaseFilePathOverride: await _databasePathForUser(keys.uid));
     await db.open();
-    final crypto = CryptoService(salt: SettingsService.fixedLocalSalt);
-    final vault = VaultRepository(db: db, crypto: crypto);
-    await vault.unlockWithPin(pin);
+    final vault = VaultRepository(db: db, keys: keys);
+    await vault.reloadFromDb();
 
-    _userId = uid;
+    _userId = keys.uid;
     _settings = settings;
     _db = db;
     _vault = vault;
@@ -114,70 +127,162 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// 解锁已有保险库。主密码不对（无对应库文件）时抛 [VaultNotFoundException]，**不新建库**。
+  Future<void> unlock(String masterPassword) async {
+    final keys = await VaultKeys.derive(masterPassword);
+    final path = await _databasePathForUser(keys.uid);
+    if (!await File(path).exists()) {
+      throw const VaultNotFoundException();
+    }
+    await _attach(keys);
+  }
+
+  /// 新建保险库。该主密码下已有库时抛 [VaultAlreadyExistsException]。
+  Future<void> createVault(String masterPassword) async {
+    final keys = await VaultKeys.derive(masterPassword);
+    final path = await _databasePathForUser(keys.uid);
+    if (await File(path).exists()) {
+      throw const VaultAlreadyExistsException();
+    }
+    await _attach(keys);
+  }
+
   Future<void> lock() async {
     await _vault?.lock();
     _isUnlocked = false;
     notifyListeners();
   }
 
-  Future<void> migrateToNewPin(String newPin) async {
-    final oldVault = vault;
+  bool get isS3ConfiguredSync => _settings != null;
+
+  Future<bool> get isS3Configured async {
+    if (_settings == null) return false;
+    final s = _settings!;
+    if (s.s3Endpoint.isEmpty || s.s3Bucket.isEmpty) return false;
+    final ak = await s.getS3AccessKey();
+    final sk = await s.getS3SecretKey();
+    return ak.isNotEmpty && sk.isNotEmpty;
+  }
+
+  /// 修改主密码：先把整库解密到内存，再用新密钥写入临时库并逐条回读校验，
+  /// 校验通过才原子替换；旧库改名为 `.bak.<时间戳>` 保留，不删除。
+  Future<void> changeMasterPassword({
+    required String currentPassword,
+    required String newPassword,
+  }) async {
+    final oldKeys = vault.keys;
     final oldDb = db;
     final oldUserId = _userId ?? (throw StateError('未登录'));
-    final newUserId = userIdFromPin(newPin);
-    if (newUserId == oldUserId) return;
 
+    final verify = await VaultKeys.derive(currentPassword);
+    if (verify.uid != oldUserId) {
+      throw StateError('当前主密码不正确');
+    }
+
+    final newKeys = await VaultKeys.derive(newPassword);
+    if (newKeys.uid == oldUserId) {
+      throw StateError('新主密码不能与当前主密码相同');
+    }
+    final newPath = await _databasePathForUser(newKeys.uid);
+    if (await File(newPath).exists()) {
+      throw StateError('该主密码下已存在另一个保险库，请换一个主密码');
+    }
+
+    // 1. 整库解密到内存。
     final plains = <Map<String, Object?>>[];
     for (final row in oldDb.listAllRows()) {
       final aad = recordRowAad(row.guid, row.type, row.updatedAt);
       try {
-        final m = await oldVault.crypto.decryptJson(
-          key: oldVault.syncKey,
+        plains.add(await _crypto.decryptJson(
+          key: oldKeys.vaultKey,
           nonce: row.nonce,
           ciphertext: row.ciphertext,
           aad: aad,
-        );
-        plains.add(m);
-      } catch (_) {}
+        ));
+      } catch (_) {
+        // 无法解密的行（历史损坏）跳过，不阻断换密。
+      }
     }
 
-    await oldVault.lock();
-    oldDb.close();
+    final oldPath = await _databasePathForUser(oldUserId);
 
-    final newDbPath = await _databasePathForUser(newUserId);
-    final newUserAccountIsNewOnDevice = !File(newDbPath).existsSync();
+    // 2. 旧库关闭（Windows 下文件被占用无法改名）。
+    await vault.lock();
+    _isUnlocked = false;
+    _db?.close();
+    _db = null;
+    _vault = null;
+    notifyListeners();
 
-    final newSettings = await SettingsService.loadForUser(_prefs, _secure, newUserId);
-    if (newUserAccountIsNewOnDevice) {
-      await newSettings.copySettingsFromUser(oldUserId);
-    } else if (!newSettings.hasUserS3FolderBaseKey) {
+    final tmpPath = '$newPath.tmp';
+    try {
+      final tmp = File(tmpPath);
+      if (await tmp.exists()) await tmp.delete();
+
+      final tmpDb = DbService(databaseFilePathOverride: tmpPath);
+      await tmpDb.open();
+      try {
+        for (final plain in plains) {
+          await upsertPlainJsonRow(
+            db: tmpDb,
+            crypto: _crypto,
+            key: newKeys.vaultKey,
+            jsonMap: plain,
+          );
+        }
+        // 3. 回读校验：每一条都必须能用新密钥解开。
+        for (final row in tmpDb.listAllRows()) {
+          await _crypto.decryptJson(
+            key: newKeys.vaultKey,
+            nonce: row.nonce,
+            ciphertext: row.ciphertext,
+            aad: recordRowAad(row.guid, row.type, row.updatedAt),
+          );
+        }
+      } finally {
+        tmpDb.close();
+      }
+
+      // 4. 原子替换 + 旧库留档。
+      await File(tmpPath).rename(newPath);
+      try {
+        await File(oldPath).rename('$oldPath.bak.${DateTime.now().millisecondsSinceEpoch}');
+      } catch (_) {
+        // 改名失败也继续：新库已就绪，旧库原样保留在旧路径，不会丢数据。
+      }
+    } catch (e) {
+      // 失败回滚：删掉半成品，重开旧库恢复会话。
+      try {
+        final tmp = File(tmpPath);
+        if (await tmp.exists()) await tmp.delete();
+      } catch (_) {}
+      final settings = await SettingsService.loadForUser(_prefs, _secure, oldUserId);
+      final db = DbService(databaseFilePathOverride: oldPath);
+      await db.open();
+      final v = VaultRepository(db: db, keys: oldKeys);
+      await v.reloadFromDb();
+      _userId = oldUserId;
+      _settings = settings;
+      _db = db;
+      _vault = v;
+      _isUnlocked = true;
+      notifyListeners();
+      rethrow;
+    }
+
+    // 5. 切换到新库：沿用本机的 S3 等设置。
+    final newSettings = await SettingsService.loadForUser(_prefs, _secure, newKeys.uid);
+    await newSettings.copySettingsFromUser(oldUserId);
+    if (!newSettings.hasUserS3FolderBaseKey) {
       await newSettings.setS3FolderBase('accounts_manager');
     }
 
-    final newPath = await _databasePathForUser(newUserId);
     final newDb = DbService(databaseFilePathOverride: newPath);
     await newDb.open();
-    final newCrypto = CryptoService(salt: SettingsService.fixedLocalSalt);
-    final newVault = VaultRepository(db: newDb, crypto: newCrypto);
-    await newVault.unlockWithPin(newPin);
-
-    for (final jsonMap in plains) {
-      await upsertPlainJsonRow(
-        db: newDb,
-        crypto: newCrypto,
-        key: newVault.syncKey,
-        jsonMap: jsonMap,
-      );
-    }
+    final newVault = VaultRepository(db: newDb, keys: newKeys);
     await newVault.reloadFromDb();
 
-    try {
-      await File(await _databasePathForUser(oldUserId)).delete();
-    } catch (_) {}
-
-    await SettingsService.clearAllKeysForUser(_prefs, oldUserId);
-
-    _userId = newUserId;
+    _userId = newKeys.uid;
     _settings = newSettings;
     _db = newDb;
     _vault = newVault;
@@ -193,7 +298,6 @@ class AppState extends ChangeNotifier {
   }
 
   /// 仅下载云端并合并；返回的冲突 GUID 写入 [cloudConflictGuids]。
-  /// 成功或未配置 S3 时返回 null；若远端租约被其他客户端占用则返回可展示给用户的提示文案。
   Future<String?> runCloudDownloadOnly() async {
     if (!await isS3Configured) return null;
     final svc = S3SyncService(
@@ -214,7 +318,6 @@ class AppState extends ChangeNotifier {
   }
 
   /// 写入记录后尝试同步该条；失败则加入冲突集合。
-  /// 正常完成返回 null；若被同步租约拒绝则返回提示文案（未更新冲突标记）。
   Future<String?> afterRecordSaved(String guid, {Map<String, Object?>? plainBefore}) async {
     if (!await isS3Configured) return null;
     final svc = S3SyncService(
@@ -242,7 +345,6 @@ class AppState extends ChangeNotifier {
   }
 
   /// 拉取本地与云端明文，用于冲突弹窗对比（需已配置 S3）。
-  /// 详情展示前：若仅有 [imageMd5] 而无本地 vault 缓存，从 S3 拉取 `.img`。
   Future<void> ensureRecordImageLocal(String guid) async {
     if (!await isS3Configured) return;
     final svc = S3SyncService(
@@ -310,11 +412,15 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> exportPortableDatabase(String destinationPath, String pin) async {
+  /// 导出可迁移库。[currentPassword] 用于二次确认身份。
+  Future<void> exportPortableDatabase(String destinationPath, String currentPassword) async {
+    final verify = await VaultKeys.derive(currentPassword);
+    if (verify.uid != userId) {
+      throw StateError('主密码不正确');
+    }
     await PortableDatabase.exportToPath(
       mainDb: db,
-      localCrypto: vault.crypto,
-      pin: pin,
+      keys: vault.keys,
       destinationPath: destinationPath,
     );
     if (_isUnlocked) {
@@ -323,27 +429,34 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// 导入可迁移库。[currentPassword] 用于二次确认身份。
   Future<void> importPortableDatabase(
     String sourcePath,
-    String pin, {
+    String currentPassword, {
     required RecordMergeConflictResolver onConflict,
   }) async {
+    final verify = await VaultKeys.derive(currentPassword);
+    if (verify.uid != userId) {
+      throw StateError('主密码不正确');
+    }
+    final keys = vault.keys;
     await vault.lock();
     _isUnlocked = false;
     notifyListeners();
 
-    await PortableDatabase.importFromPath(
-      mainDb: db,
-      localCrypto: vault.crypto,
-      pin: pin,
-      sourcePath: sourcePath,
-      onConflict: onConflict,
-    );
-
-    await vault.unlockWithPin(pin);
-    _isUnlocked = true;
-    await vault.reloadFromDb();
-    notifyListeners();
+    try {
+      await PortableDatabase.importFromPath(
+        mainDb: db,
+        keys: keys,
+        sourcePath: sourcePath,
+        onConflict: onConflict,
+      );
+    } finally {
+      vault.unlockWith(keys);
+      _isUnlocked = true;
+      await vault.reloadFromDb();
+      notifyListeners();
+    }
   }
 
   @override

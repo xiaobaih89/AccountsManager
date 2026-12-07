@@ -37,6 +37,8 @@ void main() {
 
     expect(find.textContaining('启动失败'), findsNothing);
     expect(find.textContaining('账号管理器'), findsWidgets);
-    expect(find.textContaining('PIN'), findsWidgets);
+    expect(find.textContaining('主密码'), findsWidgets);
+    expect(find.text('解锁'), findsWidgets);
+    expect(find.text('首次使用？新建保险库'), findsWidgets);
   });
 }
