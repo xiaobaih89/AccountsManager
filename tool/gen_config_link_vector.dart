@@ -1,6 +1,7 @@
 // 生成「配置链接」的参考测试向量，供非 Dart 实现（服务端/脚本）对照验证。
 //
 // 运行：dart run tool/gen_config_link_vector.dart
+// ignore_for_file: avoid_print
 import 'dart:convert';
 import 'dart:typed_data';
 

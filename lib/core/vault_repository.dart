@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:cryptography/cryptography.dart';
@@ -47,6 +48,14 @@ class VaultRepository {
   List<AccountRecord> accounts = [];
   List<PrivateNote> notes = [];
 
+  /// 账号文件夹，按 [AccountFolder.sortIndex] 升序。
+  List<AccountFolder> folders = [];
+
+  /// 文件夹清单存成**单条**记录：改名、排序都是一次原子覆盖，不必逐条更新，
+  /// 也不会把一次拖拽拆成 N 条待同步记录。
+  static const String kFolderListGuid = 'f0000000-0000-4000-8000-000000000001';
+  static const String kFolderListType = 'folders';
+
   /// 用刚派生的密钥解锁（同一实例可先 [lock] 再重新解锁）。
   void unlockWith(VaultKeys keys) => _keys = keys;
 
@@ -59,6 +68,7 @@ class VaultRepository {
   Future<void> reloadFromDb() async {
     accounts = [];
     notes = [];
+    folders = [];
     if (_keys == null) return;
     final key = syncKey;
 
@@ -75,6 +85,11 @@ class VaultRepository {
         final type = (jsonMap['type'] ?? row.type).toString();
         if (type == 'note') {
           notes.add(PrivateNote.fromJson(jsonMap));
+        } else if (type == kFolderListType) {
+          final raw = (jsonMap['folders'] as List?) ?? const [];
+          folders = [
+            for (final e in raw) AccountFolder.fromJson((e as Map).cast<String, Object?>()),
+          ]..sort((a, b) => a.sortIndex.compareTo(b.sortIndex));
         } else {
           accounts.add(AccountRecord.fromJson(jsonMap));
         }
@@ -93,6 +108,7 @@ class VaultRepository {
     String email = '',
     List<String> tags = const [],
     String remark = '',
+    String? folderId,
   }) async {
     final key = syncKey;
     final guid = _uuid.v4();
@@ -110,6 +126,8 @@ class VaultRepository {
       isPinned: false,
       useCount: 0,
       lastUsedAt: null,
+      folderId: folderId,
+      sortIndex: _nextSortIndexIn(folderId),
     );
 
     await _saveEncrypted(
@@ -311,6 +329,120 @@ class VaultRepository {
       guid: n.guid,
       imageVaultEncB64: b64,
     );
+  }
+
+  // ── 文件夹 ──────────────────────────────────────────────────────
+  //
+  // 全部向后兼容：旧库没有文件夹记录时 [folders] 为空，所有账号 folderId 为
+  // null、sortIndex 为 0，界面表现与升级前完全一致。
+
+  /// 该文件夹里下一个可用的排序位。
+  ///
+  /// 规则：文件夹内若从未手动排过序（全部为 0），新记录也给 0，继续走旧的
+  /// 自动排序；一旦有人拖拽过（存在 >0），新记录排到末尾。
+  int _nextSortIndexIn(String? folderId) {
+    final list = accounts.where((a) => a.folderId == folderId);
+    if (list.isEmpty) return 0;
+    final maxIdx = list.map((a) => a.sortIndex).reduce(math.max);
+    return maxIdx == 0 ? 0 : maxIdx + 1;
+  }
+
+  Future<void> _saveFolders() async {
+    final updatedAt = DateTime.now().toUtc().millisecondsSinceEpoch;
+    await _saveEncrypted(
+      guid: kFolderListGuid,
+      type: kFolderListType,
+      updatedAt: updatedAt,
+      deleted: false,
+      jsonMap: {
+        'type': kFolderListType,
+        'guid': kFolderListGuid,
+        'updatedAt': updatedAt,
+        'folders': [for (final f in folders) f.toJson()],
+      },
+      key: syncKey,
+    );
+  }
+
+  Future<AccountFolder> createFolder(String name) async {
+    final trimmed = name.trim();
+    if (trimmed.isEmpty) throw StateError('文件夹名不能为空');
+    final id = _uuid.v4();
+    final next = folders.isEmpty ? 1 : folders.map((f) => f.sortIndex).reduce(math.max) + 1;
+    final folder = AccountFolder(id: id, name: trimmed, sortIndex: next);
+    folders = [...folders, folder];
+    await _saveFolders();
+    return folder;
+  }
+
+  Future<void> renameFolder(String id, String name) async {
+    final trimmed = name.trim();
+    if (trimmed.isEmpty) throw StateError('文件夹名不能为空');
+    folders = [
+      for (final f in folders) f.id == id ? f.copyWith(name: trimmed) : f,
+    ];
+    await _saveFolders();
+  }
+
+  /// 删除文件夹：里面的账号不删除，退回「未分类」并重置顺序。
+  Future<void> deleteFolder(String id) async {
+    folders = folders.where((f) => f.id != id).toList();
+    await _saveFolders();
+    final affected = accounts.where((a) => a.folderId == id).toList();
+    for (final a in affected) {
+      await updateAccount(a.copyWith(folderId: null, sortIndex: 0));
+    }
+  }
+
+  /// 把账号追加到某个文件夹末尾（folderId 为 null 表示移到「未分类」）。
+  Future<void> moveAccountToFolder(String guid, String? folderId) async {
+    final rec = accounts.where((a) => a.guid == guid).firstOrNull;
+    if (rec == null) return;
+    if (rec.folderId == folderId) return;
+    await updateAccount(rec.copyWith(
+      folderId: folderId,
+      sortIndex: _nextSortIndexIn(folderId),
+    ));
+  }
+
+  /// 应用一次拖拽结果。
+  ///
+  /// [folderOrder] 是文件夹自上而下的 id 顺序；
+  /// [accountsByFolder] 的键是 folderId（null = 未分类），值是该组内账号的 guid 顺序。
+  /// 只写真正变化的记录，避免一次拖拽产生大量无意义的 updatedAt 变更。
+  Future<void> applyLayout({
+    required List<String> folderOrder,
+    required Map<String?, List<String>> accountsByFolder,
+  }) async {
+    var changedFolders = false;
+    final reordered = <AccountFolder>[];
+    for (var i = 0; i < folderOrder.length; i++) {
+      final f = folders.where((x) => x.id == folderOrder[i]).firstOrNull;
+      if (f == null) continue;
+      final want = i + 1;
+      if (f.sortIndex != want) changedFolders = true;
+      reordered.add(f.copyWith(sortIndex: want));
+    }
+    // folderOrder 里没列到的（理论上不会发生）保持原样追加在末尾。
+    for (final f in folders) {
+      if (!reordered.any((x) => x.id == f.id)) reordered.add(f);
+    }
+    if (changedFolders) {
+      folders = reordered;
+      await _saveFolders();
+    }
+
+    for (final entry in accountsByFolder.entries) {
+      final folderId = entry.key;
+      final guids = entry.value;
+      for (var i = 0; i < guids.length; i++) {
+        final rec = accounts.where((a) => a.guid == guids[i]).firstOrNull;
+        if (rec == null) continue;
+        final want = i + 1;
+        if (rec.folderId == folderId && rec.sortIndex == want) continue;
+        await updateAccount(rec.copyWith(folderId: folderId, sortIndex: want));
+      }
+    }
   }
 
   Future<void> _saveEncrypted({

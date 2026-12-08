@@ -29,6 +29,8 @@ class AccountRecord {
     required this.lastUsedAt,
     this.imageMd5,
     this.imageVaultEncB64,
+    this.folderId,
+    this.sortIndex = 0,
   });
 
   final String guid;
@@ -52,6 +54,16 @@ class AccountRecord {
   /// 仅本地：保险库加密后的图片 Base64。
   final String? imageVaultEncB64;
 
+  /// 所属文件夹 id；null 表示「未分类」。
+  ///
+  /// 旧版本创建的记录没有这个键，读出即 null——因此升级后老数据全部落在
+  /// 「未分类」里，行为与升级前一致（见 [fromJson]）。
+  final String? folderId;
+
+  /// 文件夹内的手动排序位。0 表示「从未手动排过」，此时沿用旧版的自动排序
+  /// （置顶 → 常用 → 最近使用 → 最近修改），保证老用户升级后看到的顺序不变。
+  final int sortIndex;
+
   AccountRecord copyWith({
     int? updatedAt,
     String? title,
@@ -66,6 +78,8 @@ class AccountRecord {
     int? lastUsedAt,
     Object? imageMd5 = _kUnsetImageField,
     Object? imageVaultEncB64 = _kUnsetImageField,
+    Object? folderId = _kUnsetImageField,
+    int? sortIndex,
   }) {
     return AccountRecord(
       guid: guid,
@@ -84,9 +98,13 @@ class AccountRecord {
       imageVaultEncB64: identical(imageVaultEncB64, _kUnsetImageField)
           ? this.imageVaultEncB64
           : imageVaultEncB64 as String?,
+      folderId: identical(folderId, _kUnsetImageField) ? this.folderId : folderId as String?,
+      sortIndex: sortIndex ?? this.sortIndex,
     );
   }
 
+  /// 只在真的有值时才写入新字段——旧记录重新保存后不会凭空多出
+  /// `folderId: null` / `sortIndex: 0`，减少与其它设备的内容差异。
   Map<String, Object?> toJson() => {
         'type': 'account',
         'guid': guid,
@@ -103,6 +121,8 @@ class AccountRecord {
         'lastUsedAt': lastUsedAt,
         if (imageMd5 != null) 'imageMd5': imageMd5,
         if (imageVaultEncB64 != null) 'imageVaultEncB64': imageVaultEncB64,
+        if (folderId != null) 'folderId': folderId,
+        if (sortIndex != 0) 'sortIndex': sortIndex,
       };
 
   static AccountRecord fromJson(Map<String, Object?> json) {
@@ -122,8 +142,38 @@ class AccountRecord {
       lastUsedAt: (json['lastUsedAt'] as num?)?.toInt(),
       imageMd5: json['imageMd5']?.toString(),
       imageVaultEncB64: json['imageVaultEncB64']?.toString(),
+      // 旧版本没有这两个键：folderId 落空（未分类），sortIndex 为 0（沿用自动排序）。
+      folderId: (json['folderId']?.toString().isEmpty ?? true) ? null : json['folderId']!.toString(),
+      sortIndex: (json['sortIndex'] as num?)?.toInt() ?? 0,
     );
   }
+}
+
+/// 账号文件夹。单层结构：不支持嵌套，避免拖拽与同步复杂化。
+class AccountFolder {
+  const AccountFolder({
+    required this.id,
+    required this.name,
+    required this.sortIndex,
+  });
+
+  final String id;
+  final String name;
+  final int sortIndex;
+
+  AccountFolder copyWith({String? name, int? sortIndex}) => AccountFolder(
+        id: id,
+        name: name ?? this.name,
+        sortIndex: sortIndex ?? this.sortIndex,
+      );
+
+  Map<String, Object?> toJson() => {'id': id, 'name': name, 'sortIndex': sortIndex};
+
+  static AccountFolder fromJson(Map<String, Object?> j) => AccountFolder(
+        id: j['id']!.toString(),
+        name: (j['name'] ?? '').toString(),
+        sortIndex: (j['sortIndex'] as num?)?.toInt() ?? 0,
+      );
 }
 
 class PrivateNote {

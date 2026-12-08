@@ -30,6 +30,9 @@ class _AccountsPageState extends State<AccountsPage> {
   Timer? _debounce;
   bool _toolbarRefreshBusy = false;
 
+  /// 折叠状态只存内存：属于查看偏好，不值得为它写库或参与同步。
+  final Set<String> _collapsed = <String>{};
+
   @override
   void dispose() {
     _debounce?.cancel();
@@ -159,6 +162,7 @@ class _AccountsPageState extends State<AccountsPage> {
         email: result.email,
         tags: result.tags,
         remark: result.remark,
+        folderId: result.folderId,
       );
       if (result.newImageBytes != null) {
         created = await widget.state.vault.setAccountImageFromBytes(created, result.newImageBytes!);
@@ -177,6 +181,9 @@ class _AccountsPageState extends State<AccountsPage> {
         email: result.email,
         tags: result.tags,
         remark: result.remark,
+        // 换了文件夹时重置顺序位，否则会带着旧文件夹的序号插进新组。
+        folderId: result.folderId,
+        sortIndex: result.folderId == existing.folderId ? existing.sortIndex : 0,
       ));
       await widget.state.reload();
       var cur = widget.state.vault.accounts.firstWhere((a) => a.guid == existing.guid);
@@ -197,12 +204,17 @@ class _AccountsPageState extends State<AccountsPage> {
 
   @override
   Widget build(BuildContext context) {
-    final items = _filtered();
-    final conflicts = widget.state.cloudConflictGuids;
+    final searching = _searchCtrl.text.trim().isNotEmpty;
     return Scaffold(
       appBar: AppBar(
         title: const Text('账号'),
         actions: [
+          if (!searching)
+            IconButton(
+              tooltip: '新建文件夹',
+              onPressed: _createFolder,
+              icon: const Icon(Icons.create_new_folder_outlined),
+            ),
           IconButton(
             tooltip: '重新载入（已配云同步则仅下载）；触摸屏可从列表顶部下拉',
             onPressed: _toolbarRefreshBusy ? null : _refreshFromToolbar,
@@ -239,101 +251,368 @@ class _AccountsPageState extends State<AccountsPage> {
           Expanded(
             child: RefreshIndicator(
               onRefresh: _onRefresh,
-              child: items.isEmpty
-                  ? ListView(
-                      physics: const AlwaysScrollableScrollPhysics(),
-                      children: const [
-                        SizedBox(height: 120),
-                        Center(child: Text('暂无可解密的账号数据')),
-                      ],
-                    )
-                  : ListView.separated(
-                      physics: const AlwaysScrollableScrollPhysics(),
-                      itemCount: items.length,
-                      separatorBuilder: (_, __) => const Divider(height: 1),
-                      itemBuilder: (context, i) {
-                        final a = items[i];
-                        final warn = conflicts.contains(a.guid);
-                        return ListTile(
-                          title: Text(a.title.isEmpty ? '(未命名)' : a.title),
-                          subtitle: Text('${a.username}  ·  ${daysAgoText(a.updatedAt)}'),
-                          leading: Icon(a.isPinned ? Icons.push_pin : Icons.vpn_key),
-                          trailing: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              IconButton(
-                                tooltip: '复制账号',
-                                icon: const Icon(Icons.person_outline),
-                                onPressed: () => _copy('账号', a.username),
-                              ),
-                              IconButton(
-                                tooltip: '复制密码',
-                                icon: const Icon(Icons.key_outlined),
-                                onPressed: () async {
-                                  await _copy('密码', a.password);
-                                  await widget.state.vault.markAccountUsed(a);
-                                  await widget.state.reload();
-                                },
-                              ),
-                              if (warn)
-                                IconButton(
-                                  tooltip: '云不一致',
-                                  icon: const Icon(Icons.warning_amber_rounded, color: Colors.amber),
-                                  onPressed: () => _showConflictDialog(a),
-                                ),
-                              PopupMenuButton<String>(
-                                onSelected: (v) async {
-                                  if (v == 'copy_user') await _copy('账号', a.username);
-                                  if (v == 'copy_pass') {
-                                    await _copy('密码', a.password);
-                                    await widget.state.vault.markAccountUsed(a);
-                                    await widget.state.reload();
-                                  }
-                                  if (v == 'pin') {
-                                    await widget.state.vault.togglePinnedAccount(a);
-                                    await widget.state.reload();
-                                  }
-                                  if (v == 'edit') await _openEditor(existing: a);
-                                  if (v == 'del') {
-                                    if (!context.mounted) return;
-                                    final ok = await showDialog<bool>(
-                                          context: context,
-                                          builder: (dialogContext) => AlertDialog(
-                                            title: const Text('删除账号？'),
-                                            content: Text('将删除：${a.title}'),
-                                            actions: [
-                                              TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('取消')),
-                                              FilledButton(onPressed: () => Navigator.pop(dialogContext, true), child: const Text('删除')),
-                                            ],
-                                          ),
-                                        ) ??
-                                        false;
-                                    if (ok) {
-                                      await widget.state.vault.deleteAccount(a.guid);
-                                      await widget.state.reload();
-                                    }
-                                  }
-                                },
-                                itemBuilder: (context) => [
-                                  const PopupMenuItem(value: 'copy_user', child: Text('复制账号')),
-                                  const PopupMenuItem(value: 'copy_pass', child: Text('复制密码')),
-                                  PopupMenuItem(value: 'pin', child: Text(a.isPinned ? '取消置顶' : '置顶')),
-                                  const PopupMenuDivider(),
-                                  const PopupMenuItem(value: 'edit', child: Text('编辑')),
-                                  const PopupMenuItem(value: 'del', child: Text('删除')),
-                                ],
-                              ),
-                            ],
-                          ),
-                          onTap: () => _openDetails(a),
-                        );
-                      },
-                    ),
+              child: searching ? _buildSearchResults() : _buildGroupedList(),
             ),
           ),
         ],
       ),
     );
+  }
+
+  // ── 列表构建 ────────────────────────────────────────────────────
+
+  /// 旧版排序：置顶 → 常用次数 → 最近使用 → 最近修改。
+  /// 文件夹内所有 sortIndex 都是 0（从未手动排过）时沿用它，保证老用户
+  /// 升级后看到的顺序和升级前一模一样。
+  static int _legacyCompare(AccountRecord x, AccountRecord y) {
+    if (x.isPinned != y.isPinned) return x.isPinned ? -1 : 1;
+    final uc = y.useCount.compareTo(x.useCount);
+    if (uc != 0) return uc;
+    final lx = x.lastUsedAt ?? 0;
+    final ly = y.lastUsedAt ?? 0;
+    final lu = ly.compareTo(lx);
+    if (lu != 0) return lu;
+    return y.updatedAt.compareTo(x.updatedAt);
+  }
+
+  List<AccountRecord> _inFolder(String? folderId) {
+    final list = widget.state.vault.accounts.where((a) => a.folderId == folderId).toList();
+    if (list.any((a) => a.sortIndex > 0)) {
+      list.sort((x, y) {
+        if (x.isPinned != y.isPinned) return x.isPinned ? -1 : 1;
+        final c = x.sortIndex.compareTo(y.sortIndex);
+        return c != 0 ? c : y.updatedAt.compareTo(x.updatedAt);
+      });
+    } else {
+      list.sort(_legacyCompare);
+    }
+    return list;
+  }
+
+  Widget _buildSearchResults() {
+    final items = _filtered();
+    if (items.isEmpty) {
+      return ListView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        children: const [SizedBox(height: 120), Center(child: Text('没有匹配的账号'))],
+      );
+    }
+    return ListView.separated(
+      physics: const AlwaysScrollableScrollPhysics(),
+      itemCount: items.length,
+      separatorBuilder: (_, __) => const Divider(height: 1),
+      itemBuilder: (context, i) => _accountTile(items[i]),
+    );
+  }
+
+  Widget _buildGroupedList() {
+    final rows = _buildRows();
+    if (rows.isEmpty) {
+      return ListView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        children: const [SizedBox(height: 120), Center(child: Text('暂无可解密的账号数据'))],
+      );
+    }
+    return ReorderableListView.builder(
+      physics: const AlwaysScrollableScrollPhysics(),
+      buildDefaultDragHandles: false,
+      itemCount: rows.length,
+      onReorderItem: (oldIndex, newIndex) => _onReorder(rows, oldIndex, newIndex),
+      itemBuilder: (context, i) {
+        final row = rows[i];
+        final tile = row.account != null ? _accountTile(row.account!) : _folderTile(row);
+        return KeyedSubtree(key: ValueKey(row.key), child: _wrapDrag(context, i, tile));
+      },
+    );
+  }
+
+  /// 桌面端：按住鼠标就能拖；移动端：长按后才进入拖拽。
+  Widget _wrapDrag(BuildContext context, int index, Widget child) {
+    final platform = Theme.of(context).platform;
+    final touch = platform == TargetPlatform.android || platform == TargetPlatform.iOS;
+    return touch
+        ? ReorderableDelayedDragStartListener(index: index, child: child)
+        : ReorderableDragStartListener(index: index, child: child);
+  }
+
+  List<_AccountRow> _buildRows() {
+    final vault = widget.state.vault;
+    final rows = <_AccountRow>[];
+    for (final f in vault.folders) {
+      final items = _inFolder(f.id);
+      rows.add(_AccountRow.folder(f, items.length));
+      if (!_collapsed.contains(f.id)) {
+        for (final a in items) {
+          rows.add(_AccountRow.account(a));
+        }
+      }
+    }
+    final uncategorized = _inFolder(null);
+    if (vault.folders.isNotEmpty) {
+      rows.add(_AccountRow.uncategorized(uncategorized.length));
+      if (!_collapsed.contains(_kUncatKey)) {
+        for (final a in uncategorized) {
+          rows.add(_AccountRow.account(a));
+        }
+      }
+    } else {
+      for (final a in uncategorized) {
+        rows.add(_AccountRow.account(a));
+      }
+    }
+    return rows;
+  }
+
+  static const String _kUncatKey = '_uncategorized';
+
+  /// 拖拽落点 → 重新推导分组与顺序 → 落库。
+  ///
+  /// 不维护复杂的索引数学：直接按「离它最近的上方分组标题」决定归属，
+  /// 然后把每一组的 guid 顺序原样交给 [VaultRepository.applyLayout]。
+  Future<void> _onReorder(List<_AccountRow> rows, int oldIndex, int newIndex) async {
+    // onReorderItem 的 newIndex 已按「先移除再插入」修正过，不要再自己 -1。
+    if (oldIndex == newIndex) return;
+
+    final mutable = List<_AccountRow>.of(rows);
+    final moved = mutable.removeAt(oldIndex);
+    mutable.insert(newIndex, moved);
+
+    final folderOrder = <String>[];
+    final byFolder = <String?, List<String>>{};
+    String? current;
+    for (final r in mutable) {
+      if (r.folder != null) {
+        folderOrder.add(r.folder!.id);
+        current = r.folder!.id;
+      } else if (r.isUncategorizedHeader) {
+        current = null;
+      } else if (r.account != null) {
+        (byFolder[current] ??= <String>[]).add(r.account!.guid);
+      }
+    }
+
+    // 被折叠的分组其账号不在 rows 里，保持原样：applyLayout 只动列出的 guid。
+    await widget.state.vault.applyLayout(
+      folderOrder: folderOrder,
+      accountsByFolder: byFolder,
+    );
+    await widget.state.reload();
+  }
+
+  Widget _folderTile(_AccountRow row) {
+    final folder = row.folder;
+    final key = folder?.id ?? _kUncatKey;
+    final collapsed = _collapsed.contains(key);
+    final name = folder?.name ?? '未分类';
+    return Container(
+      color: Theme.of(context).colorScheme.surfaceContainerHighest.withValues(alpha: 0.45),
+      child: ListTile(
+        dense: true,
+        leading: Icon(
+          collapsed ? Icons.folder : Icons.folder_open,
+          color: Theme.of(context).colorScheme.primary,
+        ),
+        title: Text(name, style: const TextStyle(fontWeight: FontWeight.w600)),
+        subtitle: Text('${row.count} 项'),
+        trailing: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            IconButton(
+              tooltip: collapsed ? '展开' : '折叠',
+              icon: Icon(collapsed ? Icons.expand_more : Icons.expand_less),
+              onPressed: () => setState(() {
+                if (collapsed) {
+                  _collapsed.remove(key);
+                } else {
+                  _collapsed.add(key);
+                }
+              }),
+            ),
+            if (folder != null)
+              PopupMenuButton<String>(
+                onSelected: (v) async {
+                  if (v == 'rename') await _renameFolder(folder);
+                  if (v == 'delete') await _deleteFolder(folder);
+                },
+                itemBuilder: (_) => const [
+                  PopupMenuItem(value: 'rename', child: Text('重命名')),
+                  PopupMenuItem(value: 'delete', child: Text('删除文件夹（账号不删）')),
+                ],
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _accountTile(AccountRecord a) {
+    final conflicts = widget.state.cloudConflictGuids;
+    final warn = conflicts.contains(a.guid);
+    return ListTile(
+      title: Text(a.title.isEmpty ? '(未命名)' : a.title),
+      subtitle: Text('${a.username}  ·  ${daysAgoText(a.updatedAt)}'),
+      leading: Icon(a.isPinned ? Icons.push_pin : Icons.vpn_key),
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          IconButton(
+            tooltip: '复制账号',
+            icon: const Icon(Icons.person_outline),
+            onPressed: () => _copy('账号', a.username),
+          ),
+          IconButton(
+            tooltip: '复制密码',
+            icon: const Icon(Icons.key_outlined),
+            onPressed: () async {
+              await _copy('密码', a.password);
+              await widget.state.vault.markAccountUsed(a);
+              await widget.state.reload();
+            },
+          ),
+          if (warn)
+            IconButton(
+              tooltip: '云不一致',
+              icon: const Icon(Icons.warning_amber_rounded, color: Colors.amber),
+              onPressed: () => _showConflictDialog(a),
+            ),
+          PopupMenuButton<String>(
+            onSelected: (v) async {
+              if (v == 'copy_user') await _copy('账号', a.username);
+              if (v == 'copy_pass') {
+                await _copy('密码', a.password);
+                await widget.state.vault.markAccountUsed(a);
+                await widget.state.reload();
+              }
+              if (v == 'pin') {
+                await widget.state.vault.togglePinnedAccount(a);
+                await widget.state.reload();
+              }
+              if (v == 'move') {
+                if (!mounted) return;
+                await _pickFolderFor(a);
+              }
+              if (v == 'edit') await _openEditor(existing: a);
+              if (v == 'del') await _confirmDelete(a);
+            },
+            itemBuilder: (context) => [
+              const PopupMenuItem(value: 'copy_user', child: Text('复制账号')),
+              const PopupMenuItem(value: 'copy_pass', child: Text('复制密码')),
+              PopupMenuItem(value: 'pin', child: Text(a.isPinned ? '取消置顶' : '置顶')),
+              const PopupMenuItem(value: 'move', child: Text('移动到文件夹…')),
+              const PopupMenuDivider(),
+              const PopupMenuItem(value: 'edit', child: Text('编辑')),
+              const PopupMenuItem(value: 'del', child: Text('删除')),
+            ],
+          ),
+        ],
+      ),
+      onTap: () => _openDetails(a),
+    );
+  }
+
+  Future<void> _confirmDelete(AccountRecord a) async {
+    if (!context.mounted) return;
+    final ok = await showDialog<bool>(
+          context: context,
+          builder: (dialogContext) => AlertDialog(
+            title: const Text('删除账号？'),
+            content: Text('将删除：${a.title}'),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('取消')),
+              FilledButton(onPressed: () => Navigator.pop(dialogContext, true), child: const Text('删除')),
+            ],
+          ),
+        ) ??
+        false;
+    if (!ok) return;
+    await widget.state.vault.deleteAccount(a.guid);
+    await widget.state.reload();
+  }
+
+  Future<void> _pickFolderFor(AccountRecord a) async {
+    final folders = widget.state.vault.folders;
+    final chosen = await showDialog<String?>(
+      context: context,
+      builder: (dialogContext) => SimpleDialog(
+        title: Text('把「${a.title.isEmpty ? '(未命名)' : a.title}」移到'),
+        children: [
+          for (final f in folders)
+            SimpleDialogOption(
+              onPressed: () => Navigator.pop(dialogContext, f.id),
+              child: Text(f.name),
+            ),
+          SimpleDialogOption(
+            onPressed: () => Navigator.pop(dialogContext, _kUncatKey),
+            child: const Text('未分类'),
+          ),
+        ],
+      ),
+    );
+    if (chosen == null) return;
+    await widget.state.vault.moveAccountToFolder(
+      a.guid,
+      chosen == _kUncatKey ? null : chosen,
+    );
+    await widget.state.reload();
+  }
+
+  Future<void> _createFolder() async {
+    final name = await _askFolderName('新建文件夹');
+    if (name == null) return;
+    await widget.state.vault.createFolder(name);
+    await widget.state.reload();
+  }
+
+  Future<void> _renameFolder(AccountFolder f) async {
+    final name = await _askFolderName('重命名文件夹', initial: f.name);
+    if (name == null) return;
+    await widget.state.vault.renameFolder(f.id, name);
+    await widget.state.reload();
+  }
+
+  Future<void> _deleteFolder(AccountFolder f) async {
+    if (!context.mounted) return;
+    final ok = await showDialog<bool>(
+          context: context,
+          builder: (dialogContext) => AlertDialog(
+            title: Text('删除文件夹「${f.name}」？'),
+            content: const Text('里面的账号不会被删除，会退回「未分类」。'),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('取消')),
+              FilledButton(onPressed: () => Navigator.pop(dialogContext, true), child: const Text('删除')),
+            ],
+          ),
+        ) ??
+        false;
+    if (!ok) return;
+    await widget.state.vault.deleteFolder(f.id);
+    await widget.state.reload();
+  }
+
+  Future<String?> _askFolderName(String title, {String initial = ''}) async {
+    final ctrl = TextEditingController(text: initial);
+    final result = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text(title),
+        content: TextField(
+          controller: ctrl,
+          autofocus: true,
+          decoration: const InputDecoration(labelText: '文件夹名', border: OutlineInputBorder()),
+          onSubmitted: (v) => Navigator.pop(dialogContext, v),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('取消')),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, ctrl.text),
+            child: const Text('确定'),
+          ),
+        ],
+      ),
+    );
+    ctrl.dispose();
+    final trimmed = result?.trim() ?? '';
+    return trimmed.isEmpty ? null : trimmed;
   }
 
   Future<void> _openDetails(AccountRecord a) async {
@@ -479,6 +758,7 @@ class _AccountEditorResult {
     required this.email,
     required this.tags,
     required this.remark,
+    this.folderId,
     this.newImageBytes,
     this.clearImage = false,
   });
@@ -490,6 +770,10 @@ class _AccountEditorResult {
   final String email;
   final List<String> tags;
   final String remark;
+
+  /// null 表示「未分类」。
+  final String? folderId;
+
   final Uint8List? newImageBytes;
   final bool clearImage;
 }
@@ -512,6 +796,8 @@ class _AccountEditorDialogState extends State<_AccountEditorDialog> {
   late final email = TextEditingController(text: widget.existing?.email ?? '');
   late final tags = TextEditingController(text: (widget.existing?.tags ?? const <String>[]).join(','));
   late final remark = TextEditingController(text: widget.existing?.remark ?? '');
+
+  late String? _folderId = widget.existing?.folderId;
 
   PasswordGenOptions gen = PasswordGenOptions(length: 8);
   final _picker = ImagePicker();
@@ -677,6 +963,18 @@ class _AccountEditorDialogState extends State<_AccountEditorDialog> {
               const SizedBox(height: 8),
               TextField(controller: tags, decoration: const InputDecoration(labelText: '标签（逗号分隔）', border: OutlineInputBorder())),
               const SizedBox(height: 8),
+              if (widget.state.vault.folders.isNotEmpty)
+                DropdownButtonFormField<String?>(
+                  initialValue: _folderId,
+                  decoration: const InputDecoration(labelText: '所属文件夹', border: OutlineInputBorder()),
+                  items: [
+                    const DropdownMenuItem<String?>(value: null, child: Text('未分类')),
+                    for (final f in widget.state.vault.folders)
+                      DropdownMenuItem<String?>(value: f.id, child: Text(f.name)),
+                  ],
+                  onChanged: (v) => setState(() => _folderId = v),
+                ),
+              if (widget.state.vault.folders.isNotEmpty) const SizedBox(height: 8),
               TextField(
                 controller: remark,
                 decoration: const InputDecoration(labelText: '备注', border: OutlineInputBorder()),
@@ -705,6 +1003,7 @@ class _AccountEditorDialogState extends State<_AccountEditorDialog> {
                     .toSet()
                     .toList(),
                 remark: remark.text.trim(),
+                folderId: _folderId,
                 newImageBytes: _pickedImageBytes,
                 clearImage: _clearImage,
               ),
@@ -714,5 +1013,37 @@ class _AccountEditorDialogState extends State<_AccountEditorDialog> {
         ),
       ],
     );
+  }
+}
+
+/// 列表里的一行：文件夹标题（含「未分类」）或一个账号。
+///
+/// 拖拽时按「最近的上方标题」决定归属，因此标题与账号混在同一个
+/// ReorderableListView 里，不做嵌套列表。
+class _AccountRow {
+  _AccountRow.folder(AccountFolder this.folder, this.count)
+      : account = null,
+        isUncategorizedHeader = false;
+
+  _AccountRow.uncategorized(this.count)
+      : folder = null,
+        account = null,
+        isUncategorizedHeader = true;
+
+  _AccountRow.account(AccountRecord this.account)
+      : folder = null,
+        count = 0,
+        isUncategorizedHeader = false;
+
+  final AccountFolder? folder;
+  final AccountRecord? account;
+  final bool isUncategorizedHeader;
+  final int count;
+
+  String get key {
+    final f = folder;
+    if (f != null) return 'folder:${f.id}';
+    if (isUncategorizedHeader) return 'folder:__uncategorized';
+    return 'account:${account!.guid}';
   }
 }
