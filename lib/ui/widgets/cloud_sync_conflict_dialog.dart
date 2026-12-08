@@ -42,7 +42,10 @@ String _diffFieldSummary(Map<String, Object?>? local, Map<String, Object?>? remo
   return '不一致字段（已忽略更新时间、最后使用时间、使用次数）：${diff.join('、')}';
 }
 
-/// 返回：local | remote | both | skip
+/// 返回：local（保留本机改动并上传覆盖云端）| remote（用云端覆盖本机）。
+///
+/// 只保留这两种结果：其余（暂不处理、保留两者）要么会让冲突悬而未决，
+/// 要么需要在小屏上比对两份 JSON 才能决定，实际使用中没人会选。
 Future<String?> showCloudSyncConflictDialog(
   BuildContext context,
   RecordMergeConflict conflict,
@@ -73,6 +76,12 @@ Future<String?> showCloudSyncConflictDialog(
                 Text('类型：${conflict.type}', style: Theme.of(ctx).textTheme.titleSmall),
                 const SizedBox(height: 8),
                 Text(summary, style: Theme.of(ctx).textTheme.bodyMedium),
+                const SizedBox(height: 6),
+                Text(
+                  '二选一，另一份不会保留：「保留我的改动」会把本机版本上传覆盖云端，'
+                  '「恢复成云端版本」会丢弃本机改动。',
+                  style: Theme.of(ctx).textTheme.bodySmall,
+                ),
                 const SizedBox(height: 12),
                 Text('本地 · updatedAt=${conflict.existingUpdatedAt}', style: Theme.of(ctx).textTheme.labelLarge),
                 const SizedBox(height: 4),
@@ -86,10 +95,8 @@ Future<String?> showCloudSyncConflictDialog(
           ),
         ),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, 'skip'), child: const Text('暂不处理')),
-          TextButton(onPressed: () => Navigator.pop(ctx, 'both'), child: const Text('保留两者')),
-          TextButton(onPressed: () => Navigator.pop(ctx, 'remote'), child: const Text('应用云端')),
-          FilledButton(onPressed: () => Navigator.pop(ctx, 'local'), child: const Text('应用本地')),
+          TextButton(onPressed: () => Navigator.pop(ctx, 'remote'), child: const Text('恢复成云端版本')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, 'local'), child: const Text('保留我的改动')),
         ],
       );
     },

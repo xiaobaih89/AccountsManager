@@ -54,6 +54,13 @@ Future<RecordMergeDecision?> showRecordMergeConflictDialog(
                 ),
                 const SizedBox(height: 16),
                 const Text('请选择处理方式：'),
+                const SizedBox(height: 4),
+                Text(
+                  '二选一，另一份不会保留。'
+                  '「保留$existingSideLabel」会用这一侧覆盖另一侧，'
+                  '「改用$incomingSideLabel」则相反。',
+                  style: Theme.of(dialogContext).textTheme.bodySmall,
+                ),
               ],
             ),
           ),
@@ -66,29 +73,14 @@ Future<RecordMergeDecision?> showRecordMergeConflictDialog(
             runSpacing: 8,
             alignment: WrapAlignment.start,
             children: [
+              // 破坏性更小的一项放左边、用次要样式：默认想让用户先确认再选它。
               OutlinedButton(
-                onPressed: () => Navigator.pop(dialogContext, RecordMergeDecision.skip),
-                child: Text('跳过（保留$existingSideLabel）'),
+                onPressed: () => Navigator.pop(dialogContext, RecordMergeDecision.overwrite),
+                child: Text('改用$incomingSideLabel'),
               ),
               FilledButton(
-                onPressed: () => Navigator.pop(dialogContext, RecordMergeDecision.overwrite),
-                child: Text('覆盖（使用$incomingSideLabel）'),
-              ),
-              FilledButton.tonal(
-                onPressed: () => Navigator.pop(dialogContext, RecordMergeDecision.keepBoth),
-                child: Text('保留两者（$incomingSideLabel 另存新 UUID）'),
-              ),
-              OutlinedButton(
-                onPressed: () => Navigator.pop(dialogContext, RecordMergeDecision.skipAll),
-                child: const Text('剩下全部跳过'),
-              ),
-              OutlinedButton(
-                onPressed: () => Navigator.pop(dialogContext, RecordMergeDecision.overwriteAll),
-                child: const Text('剩下全部覆盖'),
-              ),
-              OutlinedButton(
-                onPressed: () => Navigator.pop(dialogContext, RecordMergeDecision.keepBothAll),
-                child: const Text('剩下全部保留两者'),
+                onPressed: () => Navigator.pop(dialogContext, RecordMergeDecision.skip),
+                child: Text('保留$existingSideLabel'),
               ),
             ],
           ),

@@ -411,71 +411,6 @@ class S3SyncService {
     );
   }
 
-  /// 冲突解决：保留云端副本为新 GUID，并上传清单。
-  Future<void> keepBothFromRemote(String guid) async {
-    await _runExclusive(() => _keepBothOnce(guid));
-  }
-
-  Future<void> _keepBothOnce(String guid) async {
-    final client = await _requireClient();
-    final holderId = const Uuid().v4();
-    final lockKey = '$_prefix/.accounts-manager-sync-lock.json';
-    final uuidGen = const Uuid();
-    await runWithS3SyncLease(
-      client: client,
-      lockObjectKey: lockKey,
-      holderId: holderId,
-      run: () async {
-        final remoteBytes = await client.getObject(recordObjectKey(guid));
-        if (remoteBytes == null) return;
-        final decoded = _RowBytes.decode(remoteBytes);
-        final remoteRow = DbRecordRow(
-          guid: guid,
-          type: decoded.type,
-          updatedAt: decoded.updatedAt,
-          deleted: decoded.deleted,
-          nonce: decoded.nonce,
-          ciphertext: decoded.ciphertext,
-        );
-        final remotePlain = await _tryDecryptWire(remoteRow);
-        if (remotePlain == null) {
-          throw StateError('无法解密云端记录');
-        }
-        final copy = Map<String, Object?>.from(remotePlain);
-        copy['guid'] = uuidGen.v4();
-        copy['updatedAt'] = DateTime.now().toUtc().millisecondsSinceEpoch;
-        final newGuid = copy['guid'] as String;
-        final imgBytes = await client.getObject(recordImageObjectKey(guid));
-        if (imgBytes != null) {
-          final raw = await wireDecryptImageBytes(
-            wireKey: vault.wireSyncKey,
-            guid: guid,
-            wireBlob: imgBytes,
-          );
-          final newWire = await wireEncryptImageBytes(
-            wireKey: vault.wireSyncKey,
-            guid: newGuid,
-            rawBytes: raw,
-          );
-          await client.putObject(recordImageObjectKey(newGuid), newWire);
-          copy[kImageMd5Key] = md5HexOfBytes(newWire);
-          copy[kImageVaultEncB64Key] = await vaultEncryptImageToBase64(
-            vaultKey: vault.syncKey,
-            guid: newGuid,
-            rawBytes: raw,
-          );
-        }
-        await upsertPlainJsonRow(db: db, crypto: crypto, key: vault.syncKey, jsonMap: copy);
-        final inserted = db.getRow(newGuid);
-        if (inserted == null) throw StateError('写入失败：$newGuid');
-        await client.putObject(recordObjectKey(inserted.guid), await _encodeWireUpload(client, inserted));
-        final newManifest = await _manifestFromLocalRowsWire(db.listAllRows());
-        await _uploadManifest(client, newManifest);
-        await vault.reloadFromDb();
-        await settings.setS3LastSyncSuccessEpochMs(DateTime.now().toUtc().millisecondsSinceEpoch);
-      },
-    );
-  }
 
   Future<S3BlobStore> _requireClient() async {
     if (blobStoreOverride != null) return blobStoreOverride!;
@@ -1046,6 +981,10 @@ class S3SyncService {
             final inserted = db.getRow(newGuid);
             if (inserted == null) throw StateError('写入失败：$newGuid');
             await client.putObject(recordObjectKey(inserted.guid), await _encodeWireUpload(client, inserted));
+            // 原 guid 本地未被改动，必须把本地版本推上去覆盖云端那份，
+            // 否则下次同步仍会把它判成冲突（manifest 与对象内容不一致）。
+            // 注：UI 已不再提供「保留两者」，这条分支目前不可达，仅为将来留正确实现。
+            await client.putObject(recordObjectKey(guid), await _encodeWireUpload(client, local));
             break;
         }
       }

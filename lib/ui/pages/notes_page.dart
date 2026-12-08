@@ -103,8 +103,6 @@ class _NotesPageState extends State<NotesPage> {
     try {
       if (choice == 'local') await widget.state.resolveConflictApplyLocal(n.guid);
       if (choice == 'remote') await widget.state.resolveConflictApplyRemote(n.guid);
-      if (choice == 'both') await widget.state.resolveConflictKeepBoth(n.guid);
-      if (choice == 'skip') widget.state.removeConflictFlag(n.guid);
     } catch (e) {
       if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('处理失败：$e')));
     }

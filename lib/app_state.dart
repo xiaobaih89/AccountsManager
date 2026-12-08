@@ -400,19 +400,6 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> resolveConflictKeepBoth(String guid) async {
-    final svc = S3SyncService(
-      settings: settings,
-      db: db,
-      crypto: vault.crypto,
-      vault: vault,
-    );
-    await svc.keepBothFromRemote(guid);
-    cloudConflictGuids.remove(guid);
-    await reload();
-    notifyListeners();
-  }
-
   /// 导出可迁移库。[currentPassword] 用于二次确认身份。
   Future<void> exportPortableDatabase(String destinationPath, String currentPassword) async {
     final verify = await VaultKeys.derive(currentPassword);
