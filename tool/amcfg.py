@@ -11,15 +11,23 @@
 --------
     python amcfg.py \\
         --endpoint https://s3.example.com:9000 \\
+        --region us-east-1 \\
         --bucket accounts \\
         --access-key AKID... \\
         --secret-key Secret...
 
 回车后提示输入主密码（必须与目标设备上保险库的主密码**完全一致**）。
 
-常用可选参数
-------------
-    --region ap-guangzhou      默认 us-east-1；阿里云/腾讯云要填真实地域
+--region 是**必填**，没有默认值：AWS / 腾讯云 COS / 阿里云 OSS / MinIO 各不相同，
+猜错只会在同步时收到 401/403，不如一开始就要求写清楚。
+
+        AWS S3      us-east-1 / ap-southeast-1 / ap-northeast-1 ...
+        腾讯云 COS  ap-guangzhou / ap-shanghai / ap-beijing ...
+        阿里云 OSS  cn-hangzhou / cn-shanghai / cn-beijing ...
+        MinIO       任意非空占位，通常 us-east-1
+
+其他参数
+--------
     --folder accounts_manager  对象根文件夹，默认 accounts_manager
     --virtual-hosted           使用虚拟主机寻址（默认路径寻址 path-style）
     --out config.txt           同时存一份 .txt
@@ -74,7 +82,6 @@ NONCE_BYTES = 12
 TAG_BYTES = 16
 MAX_LINK_LENGTH = 8192
 
-DEFAULT_REGION = "us-east-1"
 DEFAULT_FOLDER = "accounts_manager"
 
 
@@ -186,10 +193,14 @@ def normalize_endpoint(raw: str, bucket: str) -> str:
     if not low.startswith("https://"):
         raise LinkError("Endpoint 必须以 https:// 开头")
     host = ep[len("https://"):].split("/")[0].lower()
-    if bucket and bucket.lower() in host:
-        raise LinkError(
-            f"Endpoint 里不要带 Bucket（检测到 '{bucket}'）。"
-            "应填服务根地址，例如 https://s3.ap-southeast-1.amazonaws.com"
+    # 常见错误：把「虚拟主机地址」整段粘进了 Endpoint。只做提示、不阻断——
+    # 桶名恰好等于服务前缀时（如桶名 s3 + https://s3.amazonaws.com）这是合法配置。
+    if bucket and host.startswith(bucket.strip().lower() + "."):
+        sys.stderr.write(
+            f"⚠️  警告：Endpoint 主机名以 '{bucket}.' 开头，看起来把 Bucket 写进了 Endpoint。\n"
+            f"    若这是虚拟主机地址（xxx.s3.region.amazonaws.com），Endpoint 应只填服务根：\n"
+            f"    https://s3.{'<region>'}.amazonaws.com\n"
+            f"    若桶名本身就等于服务前缀（如桶名 s3），忽略此警告。\n"
         )
     return ep
 
@@ -246,10 +257,13 @@ def cmd_generate(args: argparse.Namespace) -> int:
 
     region = (args.region or "").strip()
     if not region:
-        region = DEFAULT_REGION
-        if not args.quiet:
-            print(f"· 未指定 --region，按 {DEFAULT_REGION} 写入"
-                  "（阿里云/腾讯云请用 --region 指定真实地域）", file=sys.stderr)
+        raise LinkError(
+            "--region 必须显式指定（没有默认值）。常见取值：\n"
+            "  AWS S3       us-east-1 / ap-southeast-1 / ap-northeast-1\n"
+            "  腾讯云 COS   ap-guangzhou / ap-shanghai / ap-beijing\n"
+            "  阿里云 OSS   cn-hangzhou / cn-shanghai / cn-beijing\n"
+            "  MinIO        任意非空占位，通常 us-east-1"
+        )
 
     config = {
         "e": endpoint,
@@ -387,7 +401,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--bucket", help="桶名，例如 accounts")
     p.add_argument("--access-key", help="AccessKeyId（不填则提示输入）")
     p.add_argument("--secret-key", help="SecretAccessKey（不填则提示输入）")
-    p.add_argument("--region", default="", help=f"地域，默认 {DEFAULT_REGION}")
+    p.add_argument("--region", default="", help="地域，必填，例如 us-east-1 / ap-guangzhou / cn-hangzhou")
     p.add_argument("--folder", default=DEFAULT_FOLDER, help=f"对象根文件夹，默认 {DEFAULT_FOLDER}")
     p.add_argument("--virtual-hosted", action="store_true", help="使用虚拟主机寻址（默认 path-style）")
     p.add_argument("--out", metavar="FILE", help="同时保存一份 .txt")
@@ -417,7 +431,7 @@ def main(argv: Optional[list] = None) -> int:
     if args.decode:
         return cmd_decode(args)
     if not args.endpoint or not args.bucket:
-        parser.error("需要 --endpoint 和 --bucket（或用 --decode / --self-test）")
+        parser.error("需要 --endpoint、--region 和 --bucket（或用 --decode / --self-test）")
     return cmd_generate(args)
 
 
