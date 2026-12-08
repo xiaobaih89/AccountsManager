@@ -217,6 +217,15 @@ def read_password(args: argparse.Namespace, confirm: bool) -> str:
         if not pw:
             raise LinkError(f"环境变量 {args.password_env} 为空或未设置")
         return pw
+
+    # 没有终端时绝不能让 getpass 卡死（cron / systemd / CI 会永久挂起）。
+    if not sys.stdin.isatty():
+        raise LinkError(
+            "当前不是交互终端，无法弹出密码输入框。请改用：\n"
+            "  echo '主密码' | python amcfg.py ... --password-stdin\n"
+            "  或  AMCFG_PASSWORD='主密码' python amcfg.py ... --password-env AMCFG_PASSWORD"
+        )
+
     pw = getpass.getpass("主密码（与目标设备保险库一致）: ")
     if not pw:
         raise LinkError("主密码为空")
