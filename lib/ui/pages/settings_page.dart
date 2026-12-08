@@ -11,6 +11,7 @@ import '../../core/s3/s3_sync_lock.dart';
 import '../../core/s3/s3_sync_service.dart';
 import '../widgets/merge_conflict_dialog.dart';
 import '../widgets/obscuring_text_field.dart';
+import '../widgets/sync_config_dialog.dart';
 import '../widgets/password_dialog.dart';
 
 class SettingsPage extends StatefulWidget {
@@ -288,6 +289,28 @@ class _SettingsPageState extends State<SettingsPage> {
               if (ok == true) {
                 // values are saved inside dialog via callbacks from state
               }
+            },
+          ),
+          ListTile(
+            title: const Text('导出配置链接'),
+            subtitle: const Text('生成一条用当前主密码加密的链接，可在另一台设备上导入，免去手抄 AK/SK'),
+            trailing: const Icon(Icons.ios_share),
+            onTap: () async {
+              await showSyncConfigExportDialog(context, state: widget.state);
+            },
+          ),
+          ListTile(
+            title: const Text('从链接导入'),
+            subtitle: const Text('粘贴配置链接或选择 .txt 文件；需与导出时使用同一主密码'),
+            trailing: const Icon(Icons.download_outlined),
+            onTap: () async {
+              final ok = await showSyncConfigImportDialog(context, state: widget.state);
+              if (ok != true) return;
+              if (!context.mounted) return;
+              setState(() {});
+              ScaffoldMessenger.of(context).showSnackBar(
+                const SnackBar(content: Text('已导入云同步配置，建议点「测试云同步配置」验证一次')),
+              );
             },
           ),
           const SizedBox(height: 8),

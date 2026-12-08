@@ -21,6 +21,7 @@ class VaultKeys {
     required this.uid,
     required this.vaultKey,
     required this.wireKey,
+    required this.configKey,
   });
 
   /// 16 位十六进制标识；用于库文件名、配置键前缀与云端对象前缀。
@@ -33,6 +34,12 @@ class VaultKeys {
 
   /// 云端对象 / 可迁移库加密密钥（AES-256-GCM）。
   final SecretKey wireKey;
+
+  /// 云同步配置导出链接的加密密钥。
+  ///
+  /// 与 [vaultKey] / [wireKey] 做域分离：即使有人把一段「配置链接」的密文当成
+  /// 记录密文喂给同步逻辑，AAD 与密钥都不同，解不开也伪造不了。
+  final SecretKey configKey;
 
   /// PBKDF2 的 salt 参数：固定的域分隔常量，不是每库随机盐。
   static const String kdfSalt = 'accounts-manager/kdf/v1';
@@ -50,6 +57,7 @@ class VaultKeys {
   static const String _uidInfo = 'accounts-manager/uid/v1';
   static const String _vaultInfo = 'accounts-manager/vault/v1';
   static const String _wireInfo = 'accounts-manager/wire/v1';
+  static const String _configInfo = 'accounts-manager/config/v1';
 
   /// 由主密码派生全部密钥材料。同一主密码恒得同一结果，因此可跨设备恢复。
   ///
@@ -67,6 +75,7 @@ class VaultKeys {
       uid: _hex(_expand(master, _uidInfo, 8)),
       vaultKey: SecretKey(_expand(master, _vaultInfo, 32)),
       wireKey: SecretKey(_expand(master, _wireInfo, 32)),
+      configKey: SecretKey(_expand(master, _configInfo, 32)),
     );
   }
 

@@ -1,6 +1,8 @@
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'sync_config_link.dart';
+
 /// 按主密码派生的 [userId]（16 位十六进制）隔离配置与安全存储键。
 ///
 /// 注意：本类**不参与密钥派生**。密钥（含本地库与云端两把）统一由
@@ -115,6 +117,28 @@ class SettingsService {
   Future<void> clearS3Keys() async {
     await _secure.delete(key: _secureKey(_kS3AccessKey));
     await _secure.delete(key: _secureKey(_kS3SecretKey));
+  }
+
+  /// 读出当前用户的完整云同步配置（含安全存储里的 AK/SK），用于生成导出链接。
+  Future<S3SyncConfig> readS3Config() async => S3SyncConfig(
+        endpoint: s3Endpoint,
+        region: s3Region,
+        bucket: s3Bucket,
+        accessKey: await getS3AccessKey(),
+        secretKey: await getS3SecretKey(),
+        folderBase: s3FolderBase,
+        usePathStyle: s3UsePathStyle,
+      );
+
+  /// 用导入的配置覆盖本机设置。
+  Future<void> applyS3Config(S3SyncConfig c) async {
+    await setS3Endpoint(c.endpoint);
+    await setS3Region(c.region);
+    await setS3Bucket(c.bucket);
+    await setS3FolderBase(c.folderBase);
+    await setS3UsePathStyle(c.usePathStyle);
+    await setS3AccessKey(c.accessKey);
+    await setS3SecretKey(c.secretKey);
   }
 
   /// 将 [fromUserId] 的本机偏好与安全存储（S3 密钥等）复制到当前用户（目标用户）。
