@@ -105,6 +105,26 @@ flutter analyze
 flutter test
 ```
 
+### 构建 Android 的环境要求
+
+Flutter 3.50 的 Android 工具链要求较新，缺任何一个都会在构建中期才报错，先备齐：
+
+| 组件 | 版本 | 说明 |
+|---|---|---|
+| JDK | **21 或更高** | AGP 9.3 的 lint 用到 `List.removeLast()`（Java 21 API），用 JDK 17 会崩 |
+| Gradle | 9.5.0 | 见 `android/gradle/wrapper/gradle-wrapper.properties` |
+| AGP | 9.3.1 | 见 `android/settings.gradle.kts` |
+| Kotlin | 2.4.20 | 同上 |
+| Android SDK | platform 34/35/36 + build-tools 34/35/36 + NDK 28.2.13676358 + CMake 3.22.1 | `jni` 插件走 CMake 原生构建，需要 NDK |
+
+几处已知的坑（已在 `android/` 下的构建脚本里处理，改动前请先读注释）：
+
+- `kotlin.incremental=false`：pub 缓存在 C 盘、工程在 D 盘时，Kotlin 增量编译会抛
+  `this and base files have different roots`。
+- `screen_protector 1.5.3` 在 AGP ≥ 9 时不自带 Kotlin 插件，需在根 `build.gradle.kts` 补。
+- 部分插件把 `compileSdk` 硬编码成 34，而 `flutter_plugin_android_lifecycle` 要求 36，
+  根脚本里统一抬到了 36。
+
 云同步用例使用内存对象存储注入，**不访问真实 S3**、不读取本机填写的密钥。
 PBKDF2 的正确性由 `test/kdf_test.dart` 用 Python `hashlib.pbkdf2_hmac` 的独立向量锁定；
 单测把迭代次数压到 1000，全套 49 个用例约 2 秒跑完。
