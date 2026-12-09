@@ -58,9 +58,18 @@ void main() {
 
     expect(find.text('工作'), findsOneWidget, reason: '文件夹标题');
     expect(find.text('未分类'), findsOneWidget, reason: '未分类分组标题');
-    expect(find.text('工作账号'), findsOneWidget);
-    expect(find.text('私人账号'), findsOneWidget);
     expect(find.text('1 项'), findsNWidgets(2), reason: '两个组各 1 项');
+    // 分组默认折叠，展开前看不到组内账号
+    expect(find.text('工作账号'), findsNothing, reason: '默认折叠');
+    expect(find.text('私人账号'), findsNothing, reason: '默认折叠');
+
+    await tester.tap(find.byTooltip('展开').first);
+    await tester.pump();
+    await tester.tap(find.byTooltip('展开').first);
+    await tester.pump();
+
+    expect(find.text('工作账号'), findsOneWidget, reason: '展开后可见');
+    expect(find.text('私人账号'), findsOneWidget, reason: '展开后可见');
   });
 
   testWidgets('没有文件夹时退化成平铺列表，不出现分组标题', (WidgetTester tester) async {
@@ -75,13 +84,17 @@ void main() {
     expect(find.text('未分类'), findsNothing, reason: '没有文件夹时不显示分组头，保持旧观感');
   });
 
-  testWidgets('折叠后该组账号不显示，标题仍在', (WidgetTester tester) async {
+  testWidgets('展开后再折叠，该组账号重新隐藏、标题仍在', (WidgetTester tester) async {
     final state = await prepare(tester, (s) async {
       final f = await s.vault.createFolder('折叠我');
       await s.vault.createAccount(title: '组内账号', username: 'u', password: 'p', folderId: f.id);
     });
 
     await tester.pumpWidget(MaterialApp(home: AccountsPage(state: state)));
+    await tester.pump();
+    expect(find.text('组内账号'), findsNothing, reason: '默认折叠');
+
+    await tester.tap(find.byTooltip('展开').first);
     await tester.pump();
     expect(find.text('组内账号'), findsOneWidget);
 

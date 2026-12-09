@@ -205,6 +205,8 @@ class PrivateNote {
     required this.isPinned,
     this.imageMd5,
     this.imageVaultEncB64,
+    this.folderId,
+    this.sortIndex = 0,
   });
 
   final String guid;
@@ -219,6 +221,12 @@ class PrivateNote {
   final String? imageMd5;
   final String? imageVaultEncB64;
 
+  /// 所属笔记文件夹；null = 未分类。老数据没有这个字段，读进来就是 null。
+  final String? folderId;
+
+  /// 组内手动排序位；0 表示从未手动排过，沿用旧的自动排序。
+  final int sortIndex;
+
   PrivateNote copyWith({
     int? updatedAt,
     String? title,
@@ -227,6 +235,8 @@ class PrivateNote {
     bool? isPinned,
     Object? imageMd5 = _kUnsetImageField,
     Object? imageVaultEncB64 = _kUnsetImageField,
+    Object? folderId = _kUnsetImageField,
+    int? sortIndex,
   }) {
     return PrivateNote(
       guid: guid,
@@ -239,6 +249,8 @@ class PrivateNote {
       imageVaultEncB64: identical(imageVaultEncB64, _kUnsetImageField)
           ? this.imageVaultEncB64
           : imageVaultEncB64 as String?,
+      folderId: identical(folderId, _kUnsetImageField) ? this.folderId : folderId as String?,
+      sortIndex: sortIndex ?? this.sortIndex,
     );
   }
 
@@ -252,10 +264,14 @@ class PrivateNote {
         'isPinned': isPinned,
         if (imageMd5 != null) 'imageMd5': imageMd5,
         if (imageVaultEncB64 != null) 'imageVaultEncB64': imageVaultEncB64,
+        // 只在设置过时才写，保证老数据重新保存后不会凭空多出字段
+        if (folderId != null) 'folderId': folderId,
+        if (sortIndex != 0) 'sortIndex': sortIndex,
       };
 
   static PrivateNote fromJson(Map<String, Object?> json) {
     final tags = (json['tags'] as List?)?.map((e) => e.toString()).toList() ?? const <String>[];
+    final rawFolder = json['folderId']?.toString();
     return PrivateNote(
       guid: json['guid']!.toString(),
       updatedAt: (json['updatedAt'] as num).toInt(),
@@ -265,6 +281,8 @@ class PrivateNote {
       isPinned: json['isPinned'] == true,
       imageMd5: json['imageMd5']?.toString(),
       imageVaultEncB64: json['imageVaultEncB64']?.toString(),
+      folderId: (rawFolder == null || rawFolder.isEmpty) ? null : rawFolder,
+      sortIndex: (json['sortIndex'] as num?)?.toInt() ?? 0,
     );
   }
 }

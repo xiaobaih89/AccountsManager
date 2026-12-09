@@ -12,6 +12,7 @@ import '../../core/records.dart';
 import '../record_image_loader.dart';
 import '../time_utils.dart';
 import '../widgets/cloud_sync_conflict_dialog.dart';
+import '../widgets/folder_dialogs.dart';
 import '../widgets/obscuring_text_field.dart';
 import '../widgets/record_image_thumbnail.dart';
 import '../widgets/record_image_viewer.dart';
@@ -31,7 +32,8 @@ class _AccountsPageState extends State<AccountsPage> {
   bool _toolbarRefreshBusy = false;
 
   /// 折叠状态只存内存：属于查看偏好，不值得为它写库或参与同步。
-  final Set<String> _collapsed = <String>{};
+  /// 已展开的分组。默认空集合 = **全部折叠**（用户要求默认不展开）。
+  final Set<String> _expanded = <String>{};
 
   @override
   void dispose() {
@@ -395,7 +397,7 @@ class _AccountsPageState extends State<AccountsPage> {
     for (final f in vault.folders) {
       final items = _inFolder(f.id);
       rows.add(_AccountRow.folder(f, items.length));
-      if (!_collapsed.contains(f.id)) {
+      if (_expanded.contains(f.id)) {
         for (var i = 0; i < items.length; i++) {
           rows.add(_AccountRow.account(items[i], stripe: i));
         }
@@ -404,7 +406,7 @@ class _AccountsPageState extends State<AccountsPage> {
     final uncategorized = _inFolder(null);
     if (vault.folders.isNotEmpty) {
       rows.add(_AccountRow.uncategorized(uncategorized.length));
-      if (!_collapsed.contains(_kUncatKey)) {
+      if (_expanded.contains(_kUncatKey)) {
         for (var i = 0; i < uncategorized.length; i++) {
           rows.add(_AccountRow.account(uncategorized[i], stripe: i));
         }
@@ -462,7 +464,7 @@ class _AccountsPageState extends State<AccountsPage> {
   Widget _folderTile(_AccountRow row) {
     final folder = row.folder;
     final key = folder?.id ?? _kUncatKey;
-    final collapsed = _collapsed.contains(key);
+    final collapsed = !_expanded.contains(key);
     final name = folder?.name ?? '未分类';
     final scheme = Theme.of(context).colorScheme;
     final accent = folder?.color == null ? null : Color(folder!.color!);
@@ -491,9 +493,9 @@ class _AccountsPageState extends State<AccountsPage> {
               icon: Icon(collapsed ? Icons.expand_more : Icons.expand_less),
               onPressed: () => setState(() {
                 if (collapsed) {
-                  _collapsed.remove(key);
+                  _expanded.add(key);
                 } else {
-                  _collapsed.add(key);
+                  _expanded.remove(key);
                 }
               }),
             ),
@@ -516,70 +518,8 @@ class _AccountsPageState extends State<AccountsPage> {
     );
   }
 
-  /// 可选颜色。用饱和中间调，浅色/深色主题下都能看清。
-  static const List<int> _kFolderPalette = <int>[
-    0xFFE53935, // 红
-    0xFFFB8C00, // 橙
-    0xFFFDD835, // 黄
-    0xFF43A047, // 绿
-    0xFF00ACC1, // 青
-    0xFF1E88E5, // 蓝
-    0xFF8E24AA, // 紫
-    0xFF6D4C41, // 棕
-  ];
-
-  /// 返回 null=取消，-1=恢复默认，其余为颜色值。
   Future<void> _pickFolderColor(AccountFolder f) async {
-    final picked = await showDialog<int>(
-      context: context,
-      builder: (dialogContext) {
-        final current = f.color;
-        return AlertDialog(
-          title: Text('「${f.name}」颜色'),
-          content: SizedBox(
-            width: 320,
-            child: Wrap(
-              spacing: 12,
-              runSpacing: 12,
-              children: [
-                for (final c in _kFolderPalette)
-                  InkWell(
-                    onTap: () => Navigator.pop(dialogContext, c),
-                    customBorder: const CircleBorder(),
-                    child: Container(
-                      width: 44,
-                      height: 44,
-                      decoration: BoxDecoration(
-                        color: Color(c),
-                        shape: BoxShape.circle,
-                        border: Border.all(
-                          color: current == c
-                              ? Theme.of(dialogContext).colorScheme.onSurface
-                              : Colors.transparent,
-                          width: 3,
-                        ),
-                      ),
-                      child: current == c
-                          ? const Icon(Icons.check, color: Colors.white, size: 20)
-                          : null,
-                    ),
-                  ),
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(dialogContext, -1),
-              child: const Text('恢复默认'),
-            ),
-            TextButton(
-              onPressed: () => Navigator.pop(dialogContext),
-              child: const Text('取消'),
-            ),
-          ],
-        );
-      },
-    );
+    final picked = await pickFolderColor(context, folderName: f.name, current: f.color);
     if (picked == null || !mounted) return;
     await _runFolderOp(
       '设置文件夹颜色',
@@ -599,9 +539,26 @@ class _AccountsPageState extends State<AccountsPage> {
   Widget _accountTile(AccountRecord a, {int stripe = 0}) {
     final conflicts = widget.state.cloudConflictGuids;
     final warn = conflicts.contains(a.guid);
+    final hasTitle = a.title.trim().isNotEmpty;
     return ListTile(
       tileColor: _stripeTint(stripe),
-      title: Text(a.title.isEmpty ? '(未命名)' : a.title),
+      title: Row(
+        children: [
+          Flexible(child: Text(a.title.isEmpty ? '(未命名)' : a.title)),
+          // 标题右侧的复制图标：网址/应用名是常用信息，放行内比翻菜单快。
+          // 空标题时不给点（没有东西可复制）。
+          if (hasTitle)
+            IconButton(
+              tooltip: '复制网址/应用名',
+              visualDensity: VisualDensity.compact,
+              constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
+              padding: EdgeInsets.zero,
+              iconSize: 17,
+              icon: const Icon(Icons.content_copy_outlined),
+              onPressed: () => _copy('网址/应用名', a.title),
+            ),
+        ],
+      ),
       subtitle: Text('${a.username}  ·  ${daysAgoText(a.updatedAt)}'),
       leading: Icon(a.isPinned ? Icons.push_pin : Icons.vpn_key),
       trailing: Row(
@@ -635,6 +592,7 @@ class _AccountsPageState extends State<AccountsPage> {
                 await widget.state.vault.markAccountUsed(a);
                 await widget.state.reload();
               }
+              if (v == 'copy_title') await _copy('网址/应用名', a.title);
               if (v == 'pin') {
                 await widget.state.vault.togglePinnedAccount(a);
                 await widget.state.reload();
@@ -649,6 +607,12 @@ class _AccountsPageState extends State<AccountsPage> {
             itemBuilder: (context) => [
               const PopupMenuItem(value: 'copy_user', child: Text('复制账号')),
               const PopupMenuItem(value: 'copy_pass', child: Text('复制密码')),
+              PopupMenuItem(
+                value: 'copy_title',
+                // 标题为空时没有可复制的内容，直接置灰
+                enabled: hasTitle,
+                child: const Text('复制网址/应用名'),
+              ),
               PopupMenuItem(value: 'pin', child: Text(a.isPinned ? '取消置顶' : '置顶')),
               const PopupMenuItem(value: 'move', child: Text('移动到文件夹…')),
               const PopupMenuDivider(),
@@ -711,13 +675,13 @@ class _AccountsPageState extends State<AccountsPage> {
   }
 
   Future<void> _createFolder() async {
-    final name = await _askFolderName('新建文件夹');
+    final name = await askFolderName(context, title: '新建文件夹');
     if (name == null || !mounted) return;
     await _runFolderOp('新建文件夹', () => widget.state.vault.createFolder(name));
   }
 
   Future<void> _renameFolder(AccountFolder f) async {
-    final name = await _askFolderName('重命名文件夹', initial: f.name);
+    final name = await askFolderName(context, title: '重命名文件夹', initial: f.name);
     if (name == null || !mounted) return;
     await _runFolderOp('重命名文件夹', () => widget.state.vault.renameFolder(f.id, name));
   }
@@ -771,15 +735,6 @@ class _AccountsPageState extends State<AccountsPage> {
         ),
       ),
     );
-  }
-
-  Future<String?> _askFolderName(String title, {String initial = ''}) async {
-    final result = await showDialog<String>(
-      context: context,
-      builder: (_) => _FolderNameDialog(title: title, initial: initial),
-    );
-    final trimmed = result?.trim() ?? '';
-    return trimmed.isEmpty ? null : trimmed;
   }
 
   Future<void> _openDetails(AccountRecord a) async {
@@ -1220,50 +1175,3 @@ class _AccountRow {
     return 'account:${account!.guid}';
   }
 }
-
-/// 新建 / 重命名文件夹的输入框。
-///
-/// 必须是独立的 StatefulWidget：如果把 TextEditingController 建在调用方，
-/// showDialog 返回时弹窗的退场动画还没结束，此时 dispose() 会让仍在重建的
-/// TextField 用到已销毁的 controller（A TextEditingController was used after
-/// being disposed），进而抛异常、后续的落库与刷新都不会执行——
-/// 表现就是「点确定没反应，文件夹建不出来」。
-class _FolderNameDialog extends StatefulWidget {
-  const _FolderNameDialog({required this.title, this.initial = ''});
-
-  final String title;
-  final String initial;
-
-  @override
-  State<_FolderNameDialog> createState() => _FolderNameDialogState();
-}
-
-class _FolderNameDialogState extends State<_FolderNameDialog> {
-  late final TextEditingController _ctrl = TextEditingController(text: widget.initial);
-
-  @override
-  void dispose() {
-    _ctrl.dispose();
-    super.dispose();
-  }
-
-  void _submit() => Navigator.pop(context, _ctrl.text);
-
-  @override
-  Widget build(BuildContext context) {
-    return AlertDialog(
-      title: Text(widget.title),
-      content: TextField(
-        controller: _ctrl,
-        autofocus: true,
-        decoration: const InputDecoration(labelText: '文件夹名', border: OutlineInputBorder()),
-        onSubmitted: (_) => _submit(),
-      ),
-      actions: [
-        TextButton(onPressed: () => Navigator.pop(context), child: const Text('取消')),
-        FilledButton(onPressed: _submit, child: const Text('确定')),
-      ],
-    );
-  }
-}
-

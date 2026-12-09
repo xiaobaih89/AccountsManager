@@ -51,6 +51,9 @@ class VaultRepository {
   /// 账号文件夹，按 [AccountFolder.sortIndex] 升序。
   List<AccountFolder> folders = [];
 
+  /// 笔记文件夹，与账号文件夹**各自独立**（两套互不影响）。
+  List<AccountFolder> noteFolders = [];
+
   /// 上次 [reloadFromDb] 中解密失败的记录条数。
   ///
   /// 这类记录**不会**被删掉，只是暂时读不出来（密钥不匹配或数据损坏）。
@@ -61,6 +64,10 @@ class VaultRepository {
   /// 也不会把一次拖拽拆成 N 条待同步记录。
   static const String kFolderListGuid = 'f0000000-0000-4000-8000-000000000001';
   static const String kFolderListType = 'folders';
+
+  /// 笔记文件夹清单：同样的单条记录结构，只是另一条 guid。
+  static const String kNoteFolderListGuid = 'f0000000-0000-4000-8000-000000000002';
+  static const String kNoteFolderListType = 'note_folders';
 
   /// 用刚派生的密钥解锁（同一实例可先 [lock] 再重新解锁）。
   void unlockWith(VaultKeys keys) => _keys = keys;
@@ -75,9 +82,15 @@ class VaultRepository {
     accounts = [];
     notes = [];
     folders = [];
+    noteFolders = [];
     undecryptableRows = 0;
     if (_keys == null) return;
     final key = syncKey;
+
+    List<AccountFolder> parseFolders(Object? raw) => [
+          for (final e in (raw as List?) ?? const [])
+            AccountFolder.fromJson((e as Map).cast<String, Object?>()),
+        ]..sort((a, b) => a.sortIndex.compareTo(b.sortIndex));
 
     for (final row in db.listAllRows()) {
       if (row.deleted) continue;
@@ -92,11 +105,10 @@ class VaultRepository {
         final type = (jsonMap['type'] ?? row.type).toString();
         if (type == 'note') {
           notes.add(PrivateNote.fromJson(jsonMap));
+        } else if (type == kNoteFolderListType) {
+          noteFolders = parseFolders(jsonMap['folders']);
         } else if (type == kFolderListType) {
-          final raw = (jsonMap['folders'] as List?) ?? const [];
-          folders = [
-            for (final e in raw) AccountFolder.fromJson((e as Map).cast<String, Object?>()),
-          ]..sort((a, b) => a.sortIndex.compareTo(b.sortIndex));
+          folders = parseFolders(jsonMap['folders']);
         } else {
           accounts.add(AccountRecord.fromJson(jsonMap));
         }
@@ -344,7 +356,7 @@ class VaultRepository {
   // 全部向后兼容：旧库没有文件夹记录时 [folders] 为空，所有账号 folderId 为
   // null、sortIndex 为 0，界面表现与升级前完全一致。
 
-  /// 该文件夹里下一个可用的排序位。
+  /// 该文件夹里下一个可用的排序位（账号）。
   ///
   /// 规则：文件夹内若从未手动排过序（全部为 0），新记录也给 0，继续走旧的
   /// 自动排序；一旦有人拖拽过（存在 >0），新记录排到末尾。
@@ -355,39 +367,67 @@ class VaultRepository {
     return maxIdx == 0 ? 0 : maxIdx + 1;
   }
 
-  Future<void> _saveFolders() async {
+  int _nextNoteSortIndexIn(String? folderId) {
+    final list = notes.where((n) => n.folderId == folderId);
+    if (list.isEmpty) return 0;
+    final maxIdx = list.map((n) => n.sortIndex).reduce(math.max);
+    return maxIdx == 0 ? 0 : maxIdx + 1;
+  }
+
+  // ── 文件夹：账号与笔记各一套，实现共用 ────────────────────────────
+
+  List<AccountFolder> _foldersOf(_FolderScope s) =>
+      s == _FolderScope.account ? folders : noteFolders;
+
+  void _setFolders(_FolderScope s, List<AccountFolder> v) {
+    if (s == _FolderScope.account) {
+      folders = v;
+    } else {
+      noteFolders = v;
+    }
+  }
+
+  String _folderGuidOf(_FolderScope s) =>
+      s == _FolderScope.account ? kFolderListGuid : kNoteFolderListGuid;
+
+  String _folderTypeOf(_FolderScope s) =>
+      s == _FolderScope.account ? kFolderListType : kNoteFolderListType;
+
+  Future<void> _saveFoldersOf(_FolderScope s) async {
+    final guid = _folderGuidOf(s);
+    final type = _folderTypeOf(s);
     final updatedAt = DateTime.now().toUtc().millisecondsSinceEpoch;
     await _saveEncrypted(
-      guid: kFolderListGuid,
-      type: kFolderListType,
+      guid: guid,
+      type: type,
       updatedAt: updatedAt,
       deleted: false,
       jsonMap: {
-        'type': kFolderListType,
-        'guid': kFolderListGuid,
+        'type': type,
+        'guid': guid,
         'updatedAt': updatedAt,
-        'folders': [for (final f in folders) f.toJson()],
+        'folders': [for (final f in _foldersOf(s)) f.toJson()],
       },
       key: syncKey,
     );
   }
 
-  Future<AccountFolder> createFolder(String name, {int? color}) async {
+  Future<AccountFolder> _createFolderOf(_FolderScope s, String name, int? color) async {
     final trimmed = name.trim();
     if (trimmed.isEmpty) throw StateError('文件夹名不能为空');
+    final list = _foldersOf(s);
     final id = _uuid.v4();
-    final next = folders.isEmpty ? 1 : folders.map((f) => f.sortIndex).reduce(math.max) + 1;
+    final next = list.isEmpty ? 1 : list.map((f) => f.sortIndex).reduce(math.max) + 1;
     final folder = AccountFolder(id: id, name: trimmed, sortIndex: next, color: color);
-    folders = [...folders, folder];
-    await _saveFolders();
+    _setFolders(s, [...list, folder]);
+    await _saveFoldersOf(s);
     return folder;
   }
 
-  /// 设置文件夹颜色。[color] 为 null 表示恢复默认（无强调色）。
-  Future<void> setFolderColor(String id, int? color) async {
+  Future<void> _setFolderColorOf(_FolderScope s, String id, int? color) async {
     var changed = false;
-    folders = [
-      for (final f in folders)
+    _setFolders(s, [
+      for (final f in _foldersOf(s))
         if (f.id == id && f.color != color)
           () {
             changed = true;
@@ -395,29 +435,94 @@ class VaultRepository {
           }()
         else
           f,
-    ];
+    ]);
     if (!changed) return;
-    await _saveFolders();
+    await _saveFoldersOf(s);
   }
 
-  Future<void> renameFolder(String id, String name) async {
+  Future<void> _renameFolderOf(_FolderScope s, String id, String name) async {
     final trimmed = name.trim();
     if (trimmed.isEmpty) throw StateError('文件夹名不能为空');
-    folders = [
-      for (final f in folders) f.id == id ? f.copyWith(name: trimmed) : f,
-    ];
-    await _saveFolders();
+    _setFolders(s, [
+      for (final f in _foldersOf(s)) f.id == id ? f.copyWith(name: trimmed) : f,
+    ]);
+    await _saveFoldersOf(s);
   }
 
-  /// 删除文件夹：里面的账号不删除，退回「未分类」并重置顺序。
-  Future<void> deleteFolder(String id) async {
-    folders = folders.where((f) => f.id != id).toList();
-    await _saveFolders();
-    final affected = accounts.where((a) => a.folderId == id).toList();
-    for (final a in affected) {
-      await updateAccount(a.copyWith(folderId: null, sortIndex: 0));
+  /// 删除文件夹：里面的条目不删除，退回「未分类」并重置顺序。
+  Future<void> _deleteFolderOf(_FolderScope s, String id) async {
+    _setFolders(s, _foldersOf(s).where((f) => f.id != id).toList());
+    await _saveFoldersOf(s);
+    if (s == _FolderScope.account) {
+      final affected = accounts.where((a) => a.folderId == id).toList();
+      for (final a in affected) {
+        await updateAccount(a.copyWith(folderId: null, sortIndex: 0));
+      }
+    } else {
+      final affected = notes.where((n) => n.folderId == id).toList();
+      for (final n in affected) {
+        await updateNote(n.copyWith(folderId: null, sortIndex: 0));
+      }
     }
   }
+
+  Future<void> _applyLayoutOf(
+    _FolderScope s, {
+    required List<String> folderOrder,
+    required Map<String?, List<String>> byFolder,
+  }) async {
+    var changedFolders = false;
+    final list = _foldersOf(s);
+    final reordered = <AccountFolder>[];
+    for (var i = 0; i < folderOrder.length; i++) {
+      final f = list.where((x) => x.id == folderOrder[i]).firstOrNull;
+      if (f == null) continue;
+      final want = i + 1;
+      if (f.sortIndex != want) changedFolders = true;
+      reordered.add(f.copyWith(sortIndex: want));
+    }
+    // folderOrder 里没列到的（理论上不会发生）保持原样追加在末尾。
+    for (final f in list) {
+      if (!reordered.any((x) => x.id == f.id)) reordered.add(f);
+    }
+    if (changedFolders) {
+      _setFolders(s, reordered);
+      await _saveFoldersOf(s);
+    }
+
+    for (final entry in byFolder.entries) {
+      final folderId = entry.key;
+      final guids = entry.value;
+      for (var i = 0; i < guids.length; i++) {
+        final want = i + 1;
+        if (s == _FolderScope.account) {
+          final rec = accounts.where((a) => a.guid == guids[i]).firstOrNull;
+          if (rec == null) continue;
+          if (rec.folderId == folderId && rec.sortIndex == want) continue;
+          await updateAccount(rec.copyWith(folderId: folderId, sortIndex: want));
+        } else {
+          final rec = notes.where((n) => n.guid == guids[i]).firstOrNull;
+          if (rec == null) continue;
+          if (rec.folderId == folderId && rec.sortIndex == want) continue;
+          await updateNote(rec.copyWith(folderId: folderId, sortIndex: want));
+        }
+      }
+    }
+  }
+
+  // 账号侧
+
+  Future<AccountFolder> createFolder(String name, {int? color}) =>
+      _createFolderOf(_FolderScope.account, name, color);
+
+  /// 设置文件夹颜色。[color] 为 null 表示恢复默认（无强调色）。
+  Future<void> setFolderColor(String id, int? color) =>
+      _setFolderColorOf(_FolderScope.account, id, color);
+
+  Future<void> renameFolder(String id, String name) =>
+      _renameFolderOf(_FolderScope.account, id, name);
+
+  Future<void> deleteFolder(String id) => _deleteFolderOf(_FolderScope.account, id);
 
   /// 把账号追加到某个文件夹末尾（folderId 为 null 表示移到「未分类」）。
   Future<void> moveAccountToFolder(String guid, String? folderId) async {
@@ -430,7 +535,7 @@ class VaultRepository {
     ));
   }
 
-  /// 应用一次拖拽结果。
+  /// 应用一次拖拽结果（账号）。
   ///
   /// [folderOrder] 是文件夹自上而下的 id 顺序；
   /// [accountsByFolder] 的键是 folderId（null = 未分类），值是该组内账号的 guid 顺序。
@@ -438,37 +543,45 @@ class VaultRepository {
   Future<void> applyLayout({
     required List<String> folderOrder,
     required Map<String?, List<String>> accountsByFolder,
-  }) async {
-    var changedFolders = false;
-    final reordered = <AccountFolder>[];
-    for (var i = 0; i < folderOrder.length; i++) {
-      final f = folders.where((x) => x.id == folderOrder[i]).firstOrNull;
-      if (f == null) continue;
-      final want = i + 1;
-      if (f.sortIndex != want) changedFolders = true;
-      reordered.add(f.copyWith(sortIndex: want));
-    }
-    // folderOrder 里没列到的（理论上不会发生）保持原样追加在末尾。
-    for (final f in folders) {
-      if (!reordered.any((x) => x.id == f.id)) reordered.add(f);
-    }
-    if (changedFolders) {
-      folders = reordered;
-      await _saveFolders();
-    }
+  }) =>
+      _applyLayoutOf(
+        _FolderScope.account,
+        folderOrder: folderOrder,
+        byFolder: accountsByFolder,
+      );
 
-    for (final entry in accountsByFolder.entries) {
-      final folderId = entry.key;
-      final guids = entry.value;
-      for (var i = 0; i < guids.length; i++) {
-        final rec = accounts.where((a) => a.guid == guids[i]).firstOrNull;
-        if (rec == null) continue;
-        final want = i + 1;
-        if (rec.folderId == folderId && rec.sortIndex == want) continue;
-        await updateAccount(rec.copyWith(folderId: folderId, sortIndex: want));
-      }
-    }
+  // 笔记侧（与账号完全独立的一套）
+
+  Future<AccountFolder> createNoteFolder(String name, {int? color}) =>
+      _createFolderOf(_FolderScope.note, name, color);
+
+  Future<void> setNoteFolderColor(String id, int? color) =>
+      _setFolderColorOf(_FolderScope.note, id, color);
+
+  Future<void> renameNoteFolder(String id, String name) =>
+      _renameFolderOf(_FolderScope.note, id, name);
+
+  Future<void> deleteNoteFolder(String id) => _deleteFolderOf(_FolderScope.note, id);
+
+  Future<void> moveNoteToFolder(String guid, String? folderId) async {
+    final rec = notes.where((n) => n.guid == guid).firstOrNull;
+    if (rec == null) return;
+    if (rec.folderId == folderId) return;
+    await updateNote(rec.copyWith(
+      folderId: folderId,
+      sortIndex: _nextNoteSortIndexIn(folderId),
+    ));
   }
+
+  Future<void> applyNoteLayout({
+    required List<String> folderOrder,
+    required Map<String?, List<String>> notesByFolder,
+  }) =>
+      _applyLayoutOf(
+        _FolderScope.note,
+        folderOrder: folderOrder,
+        byFolder: notesByFolder,
+      );
 
   Future<void> _saveEncrypted({
     required String guid,
@@ -495,3 +608,6 @@ class VaultRepository {
     );
   }
 }
+
+/// 文件夹作用域：账号与笔记各一套，互不影响。
+enum _FolderScope { account, note }

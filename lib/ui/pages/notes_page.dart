@@ -1,7 +1,7 @@
 import 'dart:async';
-import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
 
 import '../../app_state.dart';
@@ -10,6 +10,7 @@ import '../../core/record_merge_conflict.dart';
 import '../../core/records.dart';
 import '../time_utils.dart';
 import '../widgets/cloud_sync_conflict_dialog.dart';
+import '../widgets/folder_dialogs.dart';
 import '../widgets/record_image_thumbnail.dart';
 import '../widgets/record_image_viewer.dart';
 
@@ -158,10 +159,358 @@ class _NotesPageState extends State<NotesPage> {
     if (mounted) setState(() {});
   }
 
+  // ── 文件夹（笔记专用，与账号互不影响）────────────────────────────
+
+  static const String _kUncatKey = '_uncategorized';
+
+  /// 已展开的分组。默认空集合 = 全部折叠。
+  final Set<String> _expanded = <String>{};
+
+  List<PrivateNote> _inFolder(String? folderId) {
+    final list = widget.state.vault.notes.where((n) => n.folderId == folderId).toList();
+    if (list.any((n) => n.sortIndex > 0)) {
+      list.sort((x, y) {
+        if (x.isPinned != y.isPinned) return x.isPinned ? -1 : 1;
+        final c = x.sortIndex.compareTo(y.sortIndex);
+        return c != 0 ? c : y.updatedAt.compareTo(x.updatedAt);
+      });
+    } else {
+      list.sort((x, y) {
+        if (x.isPinned != y.isPinned) return x.isPinned ? -1 : 1;
+        return y.updatedAt.compareTo(x.updatedAt);
+      });
+    }
+    return list;
+  }
+
+  List<_NoteRow> _buildRows() {
+    final vault = widget.state.vault;
+    final rows = <_NoteRow>[];
+    for (final f in vault.noteFolders) {
+      final items = _inFolder(f.id);
+      rows.add(_NoteRow.folder(f, items.length));
+      if (_expanded.contains(f.id)) {
+        for (var i = 0; i < items.length; i++) {
+          rows.add(_NoteRow.note(items[i], stripe: i));
+        }
+      }
+    }
+    final uncategorized = _inFolder(null);
+    if (vault.noteFolders.isNotEmpty) {
+      rows.add(_NoteRow.uncategorized(uncategorized.length));
+      if (_expanded.contains(_kUncatKey)) {
+        for (var i = 0; i < uncategorized.length; i++) {
+          rows.add(_NoteRow.note(uncategorized[i], stripe: i));
+        }
+      }
+    } else {
+      for (var i = 0; i < uncategorized.length; i++) {
+        rows.add(_NoteRow.note(uncategorized[i], stripe: i));
+      }
+    }
+    return rows;
+  }
+
+  Widget _buildGroupedList() {
+    final rows = _buildRows();
+    if (rows.isEmpty) {
+      return ListView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        children: const [SizedBox(height: 120), Center(child: Text('暂无可解密的笔记'))],
+      );
+    }
+    return ReorderableListView.builder(
+      physics: const AlwaysScrollableScrollPhysics(),
+      buildDefaultDragHandles: false,
+      itemCount: rows.length,
+      onReorderItem: (oldIndex, newIndex) => _onReorder(rows, oldIndex, newIndex),
+      itemBuilder: (context, i) {
+        final row = rows[i];
+        final tile = row.note != null ? _noteTile(row.note!, stripe: row.stripe) : _folderTile(row);
+        return KeyedSubtree(key: ValueKey(row.key), child: _wrapDrag(context, i, tile));
+      },
+    );
+  }
+
+  Widget _wrapDrag(BuildContext context, int index, Widget child) {
+    final platform = Theme.of(context).platform;
+    final touch = platform == TargetPlatform.android || platform == TargetPlatform.iOS;
+    return touch
+        ? ReorderableDelayedDragStartListener(index: index, child: child)
+        : ReorderableDragStartListener(index: index, child: child);
+  }
+
+  Future<void> _onReorder(List<_NoteRow> rows, int oldIndex, int newIndex) async {
+    if (oldIndex == newIndex) return;
+    final mutable = List<_NoteRow>.of(rows);
+    final moved = mutable.removeAt(oldIndex);
+    mutable.insert(newIndex, moved);
+
+    final folderOrder = <String>[];
+    final byFolder = <String?, List<String>>{};
+    String? current;
+    for (final r in mutable) {
+      if (r.folder != null) {
+        folderOrder.add(r.folder!.id);
+        current = r.folder!.id;
+      } else if (r.isUncategorizedHeader) {
+        current = null;
+      } else if (r.note != null) {
+        (byFolder[current] ??= <String>[]).add(r.note!.guid);
+      }
+    }
+
+    try {
+      await widget.state.vault.applyNoteLayout(
+        folderOrder: folderOrder,
+        notesByFolder: byFolder,
+      );
+      await widget.state.reload();
+      if (mounted) setState(() {});
+    } catch (e) {
+      if (!mounted) return;
+      _showCopyableError('调整顺序失败：$e');
+    }
+  }
+
+  Widget _buildSearchResults() {
+    final items = _filtered();
+    if (items.isEmpty) {
+      return ListView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        children: const [SizedBox(height: 120), Center(child: Text('没有匹配的笔记'))],
+      );
+    }
+    return ListView.separated(
+      physics: const AlwaysScrollableScrollPhysics(),
+      itemCount: items.length,
+      separatorBuilder: (_, __) => const Divider(height: 1),
+      itemBuilder: (context, i) => _noteTile(items[i], stripe: i),
+    );
+  }
+
+  Widget _noteTile(PrivateNote n, {int stripe = 0}) {
+    final warn = widget.state.cloudConflictGuids.contains(n.guid);
+    return ListTile(
+      tileColor: _stripeTint(stripe),
+      leading: Icon(n.isPinned ? Icons.push_pin : Icons.lock),
+      title: Text(n.title.isEmpty ? '(未命名)' : n.title),
+      subtitle: Text(daysAgoText(n.updatedAt)),
+      onTap: () => _openEditor(existing: n),
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (warn)
+            IconButton(
+              tooltip: '云不一致',
+              icon: const Icon(Icons.warning_amber_rounded, color: Colors.amber),
+              onPressed: () => _showConflictDialog(n),
+            ),
+          PopupMenuButton<String>(
+            onSelected: (v) async {
+              if (v == 'pin') {
+                await widget.state.vault.togglePinnedNote(n);
+                await widget.state.reload();
+              }
+              if (v == 'move') {
+                if (!mounted) return;
+                await _pickFolderFor(n);
+              }
+              if (v == 'edit') await _openEditor(existing: n);
+              if (v == 'del') {
+                if (!mounted) return;
+                final ok = await showDialog<bool>(
+                      context: context,
+                      builder: (dialogContext) => AlertDialog(
+                        title: const Text('删除笔记？'),
+                        content: Text('将删除：${n.title}'),
+                        actions: [
+                          TextButton(
+                            onPressed: () => Navigator.pop(dialogContext, false),
+                            child: const Text('取消'),
+                          ),
+                          FilledButton(
+                            onPressed: () => Navigator.pop(dialogContext, true),
+                            child: const Text('删除'),
+                          ),
+                        ],
+                      ),
+                    ) ??
+                    false;
+                if (ok) {
+                  await widget.state.vault.deleteNote(n.guid);
+                  await widget.state.reload();
+                }
+              }
+            },
+            itemBuilder: (context) => [
+              PopupMenuItem(value: 'pin', child: Text(n.isPinned ? '取消置顶' : '置顶')),
+              const PopupMenuItem(value: 'move', child: Text('移动到文件夹…')),
+              const PopupMenuDivider(),
+              const PopupMenuItem(value: 'edit', child: Text('编辑')),
+              const PopupMenuItem(value: 'del', child: Text('删除')),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _folderTile(_NoteRow row) {
+    final folder = row.folder;
+    final key = folder?.id ?? _kUncatKey;
+    final collapsed = !_expanded.contains(key);
+    final name = folder?.name ?? '未分类';
+    final scheme = Theme.of(context).colorScheme;
+    final accent = folder?.color == null ? null : Color(folder!.color!);
+    final background = accent == null
+        ? scheme.surfaceContainerHighest.withValues(alpha: 0.45)
+        : accent.withValues(alpha: 0.14);
+    return Container(
+      decoration: BoxDecoration(
+        color: background,
+        border: accent == null ? null : Border(left: BorderSide(color: accent, width: 4)),
+      ),
+      child: ListTile(
+        dense: true,
+        leading: Icon(
+          collapsed ? Icons.folder : Icons.folder_open,
+          color: accent ?? scheme.primary,
+        ),
+        title: Text(name, style: const TextStyle(fontWeight: FontWeight.w600)),
+        subtitle: Text('${row.count} 项'),
+        trailing: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            IconButton(
+              tooltip: collapsed ? '展开' : '折叠',
+              icon: Icon(collapsed ? Icons.expand_more : Icons.expand_less),
+              onPressed: () => setState(() {
+                if (collapsed) {
+                  _expanded.add(key);
+                } else {
+                  _expanded.remove(key);
+                }
+              }),
+            ),
+            if (folder != null)
+              PopupMenuButton<String>(
+                onSelected: (v) async {
+                  if (v == 'rename') await _renameFolder(folder);
+                  if (v == 'color') await _pickFolderColor(folder);
+                  if (v == 'delete') await _deleteFolder(folder);
+                },
+                itemBuilder: (_) => const [
+                  PopupMenuItem(value: 'rename', child: Text('重命名')),
+                  PopupMenuItem(value: 'color', child: Text('设置颜色…')),
+                  PopupMenuItem(value: 'delete', child: Text('删除文件夹（笔记不删）')),
+                ],
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _createFolder() async {
+    final name = await askFolderName(context, title: '新建文件夹');
+    if (name == null || !mounted) return;
+    await _runFolderOp('新建文件夹', () => widget.state.vault.createNoteFolder(name));
+  }
+
+  Future<void> _renameFolder(AccountFolder f) async {
+    final name = await askFolderName(context, title: '重命名文件夹', initial: f.name);
+    if (name == null || !mounted) return;
+    await _runFolderOp('重命名文件夹', () => widget.state.vault.renameNoteFolder(f.id, name));
+  }
+
+  Future<void> _deleteFolder(AccountFolder f) async {
+    if (!mounted) return;
+    final ok = await showDialog<bool>(
+          context: context,
+          builder: (dialogContext) => AlertDialog(
+            title: Text('删除文件夹「${f.name}」？'),
+            content: const Text('里面的笔记不会被删除，会退回「未分类」。'),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('取消')),
+              FilledButton(onPressed: () => Navigator.pop(dialogContext, true), child: const Text('删除')),
+            ],
+          ),
+        ) ??
+        false;
+    if (!ok || !mounted) return;
+    await _runFolderOp('删除文件夹', () => widget.state.vault.deleteNoteFolder(f.id));
+  }
+
+  Future<void> _pickFolderColor(AccountFolder f) async {
+    final picked = await pickFolderColor(context, folderName: f.name, current: f.color);
+    if (picked == null || !mounted) return;
+    await _runFolderOp(
+      '设置文件夹颜色',
+      () => widget.state.vault.setNoteFolderColor(f.id, picked == -1 ? null : picked),
+    );
+  }
+
+  Future<void> _pickFolderFor(PrivateNote n) async {
+    final folders = widget.state.vault.noteFolders;
+    final chosen = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => SimpleDialog(
+        title: const Text('移动到文件夹'),
+        children: [
+          SimpleDialogOption(
+            onPressed: () => Navigator.pop(dialogContext, _kUncatKey),
+            child: const Text('未分类'),
+          ),
+          for (final f in folders)
+            SimpleDialogOption(
+              onPressed: () => Navigator.pop(dialogContext, f.id),
+              child: Text(f.name),
+            ),
+        ],
+      ),
+    );
+    if (chosen == null || !mounted) return;
+    await _runFolderOp(
+      '移动到文件夹',
+      () => widget.state.vault.moveNoteToFolder(
+        n.guid,
+        chosen == _kUncatKey ? null : chosen,
+      ),
+    );
+  }
+
+  Future<void> _runFolderOp(String label, Future<void> Function() op) async {
+    try {
+      await op();
+      await widget.state.reload();
+      if (mounted) setState(() {});
+    } catch (e) {
+      if (!mounted) return;
+      _showCopyableError('$label失败：$e');
+    }
+  }
+
+  void _showCopyableError(String text) {
+    final messenger = ScaffoldMessenger.of(context);
+    messenger.hideCurrentSnackBar();
+    messenger.showSnackBar(
+      SnackBar(
+        content: Text(text),
+        duration: const Duration(seconds: 12),
+        action: SnackBarAction(
+          label: '复制',
+          onPressed: () async {
+            await Clipboard.setData(ClipboardData(text: text));
+          },
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    final items = _filtered();
-    final conflicts = widget.state.cloudConflictGuids;
+    final searching = _searchCtrl.text.trim().isNotEmpty;
     return Scaffold(
       appBar: AppBar(
         title: const Text('私密笔记'),
@@ -172,6 +521,11 @@ class _NotesPageState extends State<NotesPage> {
             icon: _toolbarRefreshBusy
                 ? const SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2))
                 : const Icon(Icons.refresh),
+          ),
+          IconButton(
+            tooltip: '新建文件夹',
+            onPressed: _createFolder,
+            icon: const Icon(Icons.create_new_folder_outlined),
           ),
           IconButton(onPressed: () => _openEditor(), icon: const Icon(Icons.add)),
         ],
@@ -194,74 +548,7 @@ class _NotesPageState extends State<NotesPage> {
           Expanded(
             child: RefreshIndicator(
               onRefresh: _onRefresh,
-              child: items.isEmpty
-                  ? ListView(
-                      physics: const AlwaysScrollableScrollPhysics(),
-                      children: const [
-                        SizedBox(height: 120),
-                        Center(child: Text('暂无可解密的笔记')),
-                      ],
-                    )
-                  : ListView.separated(
-                      physics: const AlwaysScrollableScrollPhysics(),
-                      itemCount: items.length,
-                      separatorBuilder: (_, __) => const Divider(height: 1),
-                      itemBuilder: (context, i) {
-                        final n = items[i];
-                        final warn = conflicts.contains(n.guid);
-                        return ListTile(
-                          tileColor: _stripeTint(i),
-                          leading: Icon(n.isPinned ? Icons.push_pin : Icons.lock),
-                          title: Text(n.title.isEmpty ? '(未命名)' : n.title),
-                          subtitle: Text(daysAgoText(n.updatedAt)),
-                          onTap: () => _openEditor(existing: n),
-                          trailing: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              if (warn)
-                                IconButton(
-                                  tooltip: '云不一致',
-                                  icon: const Icon(Icons.warning_amber_rounded, color: Colors.amber),
-                                  onPressed: () => _showConflictDialog(n),
-                                ),
-                              PopupMenuButton<String>(
-                                onSelected: (v) async {
-                                  if (v == 'pin') {
-                                    await widget.state.vault.togglePinnedNote(n);
-                                    await widget.state.reload();
-                                  }
-                                  if (v == 'edit') await _openEditor(existing: n);
-                                  if (v == 'del') {
-                                    if (!context.mounted) return;
-                                    final ok = await showDialog<bool>(
-                                          context: context,
-                                          builder: (dialogContext) => AlertDialog(
-                                            title: const Text('删除笔记？'),
-                                            content: Text('将删除：${n.title}'),
-                                            actions: [
-                                              TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('取消')),
-                                              FilledButton(onPressed: () => Navigator.pop(dialogContext, true), child: const Text('删除')),
-                                            ],
-                                          ),
-                                        ) ??
-                                        false;
-                                    if (ok) {
-                                      await widget.state.vault.deleteNote(n.guid);
-                                      await widget.state.reload();
-                                    }
-                                  }
-                                },
-                                itemBuilder: (context) => [
-                                  PopupMenuItem(value: 'pin', child: Text(n.isPinned ? '取消置顶' : '置顶')),
-                                  const PopupMenuItem(value: 'edit', child: Text('编辑')),
-                                  const PopupMenuItem(value: 'del', child: Text('删除')),
-                                ],
-                              ),
-                            ],
-                          ),
-                        );
-                      },
-                    ),
+              child: searching ? _buildSearchResults() : _buildGroupedList(),
             ),
           ),
         ],
@@ -429,3 +716,37 @@ class _NoteEditorDialogState extends State<_NoteEditorDialog> {
   }
 }
 
+/// 笔记列表的一行：文件夹标题 / 未分类标题 / 笔记本体。
+///
+/// 拖拽时按「最近的上方标题」决定归属，因此标题与笔记混在同一个
+/// ReorderableListView 里，不做嵌套列表。
+class _NoteRow {
+  _NoteRow.folder(AccountFolder this.folder, this.count)
+      : note = null,
+        isUncategorizedHeader = false,
+        stripe = 0;
+
+  _NoteRow.uncategorized(this.count)
+      : folder = null,
+        note = null,
+        isUncategorizedHeader = true,
+        stripe = 0;
+
+  _NoteRow.note(PrivateNote this.note, {this.stripe = 0})
+      : folder = null,
+        count = 0,
+        isUncategorizedHeader = false;
+
+  final AccountFolder? folder;
+  final PrivateNote? note;
+  final bool isUncategorizedHeader;
+  final int count;
+  final int stripe;
+
+  String get key {
+    final f = folder;
+    if (f != null) return 'folder:${f.id}';
+    if (isUncategorizedHeader) return 'folder:__uncategorized';
+    return 'note:${note!.guid}';
+  }
+}
