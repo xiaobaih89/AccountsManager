@@ -1,7 +1,7 @@
 import 'dart:async';
-import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
 
 import '../../app_state.dart';
@@ -427,9 +427,7 @@ class _AccountsPageState extends State<AccountsPage> {
       if (mounted) setState(() {});
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('调整顺序失败：$e'), duration: const Duration(seconds: 6)),
-      );
+      _showCopyableError('调整顺序失败：$e');
     }
   }
 
@@ -633,10 +631,26 @@ class _AccountsPageState extends State<AccountsPage> {
       if (mounted) setState(() {});
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('$label失败：$e'), duration: const Duration(seconds: 6)),
-      );
+      _showCopyableError('$label失败：$e');
     }
+  }
+
+  /// 失败提示带一个「复制」按钮——用户要能把完整异常发给开发者。
+  void _showCopyableError(String text) {
+    final messenger = ScaffoldMessenger.of(context);
+    messenger.hideCurrentSnackBar();
+    messenger.showSnackBar(
+      SnackBar(
+        content: Text(text),
+        duration: const Duration(seconds: 12),
+        action: SnackBarAction(
+          label: '复制',
+          onPressed: () async {
+            await Clipboard.setData(ClipboardData(text: text));
+          },
+        ),
+      ),
+    );
   }
 
   Future<String?> _askFolderName(String title, {String initial = ''}) async {

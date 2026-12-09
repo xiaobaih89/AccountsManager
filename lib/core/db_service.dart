@@ -34,6 +34,9 @@ class DbService {
     }
     _dbPath = dbPath;
     _db = sqlite3.open(dbPath);
+    // 多个实例（或残留进程）同时开着库时，不设等待就会立刻抛
+    // busy/readonly 一类的错误。给它 5 秒重试窗口，绝大多数争用会自己解开。
+    _db!.execute('PRAGMA busy_timeout = 5000;');
     _migrate(_db!);
   }
 
@@ -103,8 +106,8 @@ CREATE TABLE IF NOT EXISTS records (
     required Uint8List nonce,
     required Uint8List ciphertext,
   }) {
-    db.execute(
-      '''
+    void write() => db.execute(
+          '''
 INSERT INTO records (guid, type, updated_at, deleted, nonce, ciphertext)
 VALUES (?, ?, ?, ?, ?, ?)
 ON CONFLICT(guid) DO UPDATE SET
@@ -114,8 +117,31 @@ ON CONFLICT(guid) DO UPDATE SET
   nonce=excluded.nonce,
   ciphertext=excluded.ciphertext;
 ''',
-      [guid, type, updatedAt, deleted ? 1 : 0, nonce, ciphertext],
-    );
+          [guid, type, updatedAt, deleted ? 1 : 0, nonce, ciphertext],
+        );
+
+    try {
+      write();
+    } on SqliteException catch (e) {
+      if (!_isTransient(e)) rethrow;
+      // 争用没在 busy_timeout 内解开：重开一次连接再试，避免整次操作直接失败。
+      _reopen();
+      write();
+    }
+  }
+
+  /// busy / locked / readonly 都属于「连接状态问题」，重开连接往往能过去。
+  static bool _isTransient(SqliteException e) {
+    final primary = e.extendedResultCode & 0xff;
+    return primary == 5 /*BUSY*/ || primary == 6 /*LOCKED*/ || primary == 8 /*READONLY*/;
+  }
+
+  void _reopen() {
+    final path = _dbPath;
+    if (path == null) return;
+    _db?.dispose();
+    _db = sqlite3.open(path);
+    _db!.execute('PRAGMA busy_timeout = 5000;');
   }
 }
 
