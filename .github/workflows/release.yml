@@ -65,6 +65,9 @@ jobs:
           $zip = "accounts_manager-windows-v${ver}.zip"
           $src = "build/windows/x64/runner/Release"
           if (-not (Test-Path $src)) { throw "Missing build output: $src" }
+          # 把使用说明一起打进去，解压后用户第一眼能看到
+          $doc = "docs/使用说明.txt"
+          if (Test-Path $doc) { Copy-Item $doc -Destination "$src/使用说明.txt" -Force }
           Compress-Archive -Path "$src/*" -DestinationPath $zip -Force
           $zipFull = (Resolve-Path $zip).Path
           "zip_path=${zipFull}" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -NoNewline
@@ -148,14 +151,28 @@ jobs:
             "storeFile=upload-keystore.jks" \
             > android/key.properties
 
-      - name: Build APK
+      - name: Build APK (universal)
         run: flutter build apk --release --build-name="${{ steps.version.outputs.ver }}" --build-number="${{ github.run_number }}"
+
+      # 大多数手机只需要 arm64，单独出一个 20MB 左右的包
+      - name: Build APK (split per ABI)
+        run: flutter build apk --release --split-per-abi --build-name="${{ steps.version.outputs.ver }}" --build-number="${{ github.run_number }}"
+
+      - name: Collect APKs
+        run: |
+          set -e
+          mkdir -p artifacts
+          src=build/app/outputs/flutter-apk
+          cp "$src/app-release.apk"                    "artifacts/accounts_manager-${RELEASE_TAG}.apk"
+          cp "$src/app-arm64-v8a-release.apk"          "artifacts/accounts_manager-${RELEASE_TAG}-arm64-v8a.apk"
+          cp "$src/app-armeabi-v7a-release.apk"        "artifacts/accounts_manager-${RELEASE_TAG}-armeabi-v7a.apk"
+          ls -la artifacts
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: android-apk
-          path: build/app/outputs/flutter-apk/app-release.apk
+          path: artifacts/*.apk
 
   publish:
     name: GitHub Release
@@ -174,12 +191,8 @@ jobs:
           name: android-apk
           path: release-assets
 
-      - name: Rename APK with tag
-        run: |
-          set -e
-          cd release-assets
-          mv -f app-release.apk "accounts_manager-${RELEASE_TAG}.apk"
-          ls -la
+      - name: List assets
+        run: ls -la release-assets
 
       - name: Create Release
         uses: softprops/action-gh-release@v2
