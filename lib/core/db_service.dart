@@ -41,21 +41,36 @@ class DbService {
     _ensureWritable();
   }
 
-  /// 打开后立刻验证一次「真的能写」，不能写就先尝试自愈。
+  /// 打开后验证一次「真的能写」，不能写就尝试自愈。
   ///
-  /// 背景：数据库开出来是只读时（文件被外部改写/还原/替换，或本进程对数据目录
-  /// 没有写权限——被沙箱化时很常见），之后每次写都会以
-  /// `SQLiteException(8) attempt to write a readonly database` 失败，
-  /// 但文件本身的 ACL、磁盘空间、Defender 往往都完全正常。
-  /// 这里复用与写入重试相同的三级自愈：内存日志 → 换文件身份 → 报错。
+  /// 注意：**这里绝不抛异常**。写不进去很糟，但把用户挡在保险库外面更糟——
+  /// 数据库哪怕只读，账号内容仍然读得出来。所以失败时只把现场落盘留证，
+  /// 后面哪次写真的失败，再由那次操作带着真实原因报错。
   void _ensureWritable() {
     if (_probeWrite()) return;
+    final firstError = _lastProbeError;
     if (_recoverForWrite()) return;
-    throw StateError(
-      '数据库不可写（SQLite readonly）。路径：$_dbPath\n'
-      '请关闭本程序后，把该文件复制一份到别处备份，再重新打开本程序。',
-    );
+
+    final report = _diagnosisTextWith(extra: '首次探测失败：$firstError');
+    final stamp = DateTime.now().toIso8601String();
+    final body = '$stamp\n$report\n';
+    for (final t in <String>[
+      if (_dbPath != null) '$_dbPath.diagnosis.txt',
+      p.join(Directory.systemTemp.path, 'accounts_manager_db_diagnosis.txt'),
+    ]) {
+      try {
+        File(t).writeAsStringSync(body);
+      } catch (_) {/* 写不了就换下一个 */}
+    }
+    _openDiagnosis = report;
   }
+
+  /// 打开时探测失败的说明（为空表示可写）。界面可据此提示「当前只读」。
+  String? _openDiagnosis;
+  String? get openDiagnosis => _openDiagnosis;
+
+  /// 最近一次写探测抛出的具体异常，用于诊断。
+  String? _lastProbeError;
 
   /// 复制→删除→改名，给数据库换一个新的文件身份，然后重开连接。
   void _refreshFileIdentity() {
@@ -311,7 +326,10 @@ ON CONFLICT(guid) DO UPDATE SET
   /// 在任何只读状态下都会成功，得到的是假阳性。
   bool _probeWrite() {
     final d = _db;
-    if (d == null) return false;
+    if (d == null) {
+      _lastProbeError = '连接为空';
+      return false;
+    }
     try {
       d.execute('BEGIN IMMEDIATE;');
       d.execute(
@@ -322,8 +340,10 @@ ON CONFLICT(guid) DO UPDATE SET type=excluded.type;
 ''',
       );
       d.execute('ROLLBACK;');
+      _lastProbeError = null;
       return true;
-    } catch (_) {
+    } catch (e) {
+      _lastProbeError = '$e';
       try {
         d.execute('ROLLBACK;');
       } catch (_) {}
@@ -332,7 +352,9 @@ ON CONFLICT(guid) DO UPDATE SET type=excluded.type;
   }
 
   /// 写失败时附在错误里的现场信息，方便一次性定位。
-  String get _diagnosisText {
+  String get _diagnosisText => _diagnosisTextWith();
+
+  String _diagnosisTextWith({String extra = ''}) {
     final path = _dbPath ?? '(未知)';
     String pragma(String sql) {
       try {
@@ -375,6 +397,8 @@ ON CONFLICT(guid) DO UPDATE SET type=excluded.type;
         '路径: $path\n'
         '目录: $dirOk\n'
         '本进程新连接写入: $fresh\n'
+        '进程: $pid\n'
+        '${extra.isEmpty ? '' : '补充: $extra\n'}'
         'journal_mode: ${pragma('PRAGMA journal_mode')}\n'
         'query_only: ${pragma('PRAGMA query_only')}\n'
         'sqlite 版本: ${sqlite3.version.libVersion}\n'

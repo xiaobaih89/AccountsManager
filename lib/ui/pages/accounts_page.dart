@@ -252,6 +252,7 @@ class _AccountsPageState extends State<AccountsPage> {
               child: searching ? _buildSearchResults() : _buildGroupedList(),
             ),
           ),
+          if (widget.state.dbOpenDiagnosis != null) _readOnlyBanner(),
           if (widget.state.vault.undecryptableRows > 0) _undecryptableBanner(),
         ],
       ),
@@ -259,6 +260,32 @@ class _AccountsPageState extends State<AccountsPage> {
   }
 
   // ── 列表构建 ────────────────────────────────────────────────────
+
+  /// 数据库当前写不进去时的提示条。
+  ///
+  /// 打开阶段已经不再拦截解锁（能读就让你进来），这里是唯一能说明
+  /// "为什么改完保存不上"的地方。诊断全文已写入数据目录与 %TEMP%。
+  Widget _readOnlyBanner() {
+    return Material(
+      color: Theme.of(context).colorScheme.errorContainer,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        child: Row(
+          children: [
+            Icon(Icons.lock_outline, size: 18, color: Theme.of(context).colorScheme.onErrorContainer),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                '数据库当前以只读方式打开，改动无法保存。'
+                '已把诊断写入数据目录与 %TEMP%\\accounts_manager_db_diagnosis.txt。',
+                style: TextStyle(fontSize: 12, color: Theme.of(context).colorScheme.onErrorContainer),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 
   /// 有记录解密失败时的提示条。
   ///

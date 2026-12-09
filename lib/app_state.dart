@@ -57,6 +57,12 @@ class AppState extends ChangeNotifier {
 
   SettingsService get settings => _settings ?? (throw StateError('未登录'));
   DbService get db => _db ?? (throw StateError('未登录'));
+
+  /// 数据库打开时写探测失败的说明；为空表示可写。
+  ///
+  /// 打开阶段不再因为"写不进去"而拒绝解锁（那样会把用户挡在数据外面），
+  /// 改为在这里暴露状态，界面提示"当前只读"。
+  String? get dbOpenDiagnosis => _db?.openDiagnosis;
   VaultRepository get vault => _vault ?? (throw StateError('未登录'));
 
   String? get userId => _userId;
