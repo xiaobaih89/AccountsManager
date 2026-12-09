@@ -38,6 +38,77 @@ class DbService {
     // busy/readonly 一类的错误。给它 5 秒重试窗口，绝大多数争用会自己解开。
     _db!.execute('PRAGMA busy_timeout = 5000;');
     _migrate(_db!);
+    _ensureWritable();
+  }
+
+  /// 打开后立刻验证一次「真的能写」，不能写就先尝试自愈。
+  ///
+  /// 背景：数据库文件被外部改写/还原/替换后（备份工具、同步盘、杀软恢复、
+  /// 其它进程直接写入），已打开的连接或之后新建的连接会持续以
+  /// `SQLiteException(8) attempt to write a readonly database` 失败，
+  /// 但文件本身的 ACL、磁盘空间、Defender 都完全正常，容易误判成权限问题。
+  /// 处理办法是把文件「复制成新文件再换回来」，用新的 inode/文件身份重开连接。
+  void _ensureWritable() {
+    if (canWrite) return;
+    _refreshFileIdentity();
+    if (!canWrite) {
+      throw StateError(
+        '数据库不可写（SQLite readonly）。路径：$_dbPath\n'
+        '请关闭本程序后，把该文件复制一份到别处备份，再重新打开本程序。',
+      );
+    }
+  }
+
+  /// 用一个立即回滚的写事务探测写能力。不会留下任何数据变更。
+  bool get canWrite {
+    final d = _db;
+    if (d == null) return false;
+    try {
+      d.execute('BEGIN IMMEDIATE;');
+      d.execute('ROLLBACK;');
+      return true;
+    } on SqliteException {
+      try {
+        d.execute('ROLLBACK;');
+      } catch (_) {}
+      return false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// 复制→删除→改名，给数据库换一个新的文件身份，然后重开连接。
+  void _refreshFileIdentity() {
+    final path = _dbPath;
+    if (path == null) return;
+    final source = File(path);
+    if (!source.existsSync()) return;
+
+    final stamp = DateTime.now().microsecondsSinceEpoch;
+    final tmp = File('$path.recover-$stamp');
+    try {
+      source.copySync(tmp.path);
+      if (tmp.lengthSync() != source.lengthSync()) {
+        tmp.deleteSync();
+        return; // 复制不完整就别动原文件
+      }
+      _db?.dispose();
+      _db = null;
+      source.deleteSync();
+      tmp.renameSync(path);
+      _db = sqlite3.open(path);
+      _db!.execute('PRAGMA busy_timeout = 5000;');
+    } catch (_) {
+      // 自愈失败：尽量把现场恢复原状，让上层拿到清晰的错误。
+      try {
+        tmp.deleteSync();
+      } catch (_) {}
+      try {
+        _db?.dispose();
+      } catch (_) {}
+      _db = source.existsSync() ? sqlite3.open(path) : null;
+      if (_db != null) _db!.execute('PRAGMA busy_timeout = 5000;');
+    }
   }
 
   void close() {
@@ -124,8 +195,9 @@ ON CONFLICT(guid) DO UPDATE SET
       write();
     } on SqliteException catch (e) {
       if (!_isTransient(e)) rethrow;
-      // 争用没在 busy_timeout 内解开：重开一次连接再试，避免整次操作直接失败。
-      _reopen();
+      // 争用没在 busy_timeout 内解开，或连接已处于 readonly/DBMOVED 状态：
+      // 刷新文件身份重开一次再试，避免整次操作直接失败。
+      _refreshFileIdentity();
       write();
     }
   }
@@ -134,14 +206,6 @@ ON CONFLICT(guid) DO UPDATE SET
   static bool _isTransient(SqliteException e) {
     final primary = e.extendedResultCode & 0xff;
     return primary == 5 /*BUSY*/ || primary == 6 /*LOCKED*/ || primary == 8 /*READONLY*/;
-  }
-
-  void _reopen() {
-    final path = _dbPath;
-    if (path == null) return;
-    _db?.dispose();
-    _db = sqlite3.open(path);
-    _db!.execute('PRAGMA busy_timeout = 5000;');
   }
 }
 
