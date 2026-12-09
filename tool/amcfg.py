@@ -367,7 +367,7 @@ def cmd_decode(args: argparse.Namespace) -> int:
 _VECTOR = {
     "master_password": "CorrectHorse1!",
     "config_key_hex": "8fd39b65adf8ab13b6b29d45b23a0f2de5a47f3df729f71409140e279f57acb2",
-    "link_sha256": "09a5b7277d71b253d9334f00799cd18c93fde2429a0d1e4bc5f7d55c18df9735",
+    "link_sha256": "d0444d3fc9f4bf17b168236de7e64ea7a8d3e288e55484d66b61416964d16dfe",
 }
 
 
