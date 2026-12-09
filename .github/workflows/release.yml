@@ -5,13 +5,24 @@ on:
   push:
     tags:
       - "v*"
+  # 允许手动重跑某个 tag：修了构建流程后不必重新打 tag。
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "要构建并发布的 tag（例如 v0.1.0）"
+        required: true
+        type: string
 
 permissions:
   contents: write
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.event.inputs.tag || github.ref }}
   cancel-in-progress: true
+
+env:
+  # push 时取 tag 名；手动触发时取输入值。
+  RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
 
 jobs:
   build-windows:
@@ -31,7 +42,7 @@ jobs:
         id: version
         shell: bash
         run: |
-          TAG="${GITHUB_REF_NAME}"
+          TAG="${RELEASE_TAG}"
           VER="${TAG#v}"
           echo "ver=${VER}" >> "${GITHUB_OUTPUT}"
           echo "APP_VERSION=${VER}" >> "${GITHUB_ENV}"
@@ -71,14 +82,31 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Java
+      # AGP 9.3 的 lint 用到 Java 21 的 API（List.removeLast），必须 21+。
+      - name: Java 21
         uses: actions/setup-java@v4
         with:
-          distribution: zulu
-          java-version: "17"
+          distribution: temurin
+          java-version: "21"
 
-      - name: Android SDK
-        uses: android-actions/setup-android@v3
+      # 不用 android-actions/setup-android：
+      # 它内部会执行 `sdkmanager tools`，而 Google 已把该包从仓库移除，
+      # 必然报 "Failed to find package 'tools'" 并以退出码 1 失败，
+      # 导致后面所有步骤被跳过。ubuntu-latest 自带 Android SDK，
+      # 这里只补装本项目真正需要的组件。
+      - name: Android SDK components
+        env:
+          SDK_ROOT: /usr/local/lib/android/sdk
+        run: |
+          set -euo pipefail
+          SDKMGR="$(ls "$SDK_ROOT"/cmdline-tools/*/bin/sdkmanager | sort -V | tail -n1)"
+          echo "sdkmanager: $SDKMGR"
+          "$SDKMGR" --version
+          yes | "$SDKMGR" --licenses >/dev/null 2>&1 || true
+          "$SDKMGR" --install "platform-tools" "platforms;android-36" "build-tools;36.0.0"
+          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
 
       - name: Flutter
         uses: subosito/flutter-action@v2
@@ -89,7 +117,7 @@ jobs:
       - name: Version from tag
         id: version
         run: |
-          TAG="${GITHUB_REF_NAME}"
+          TAG="${RELEASE_TAG}"
           VER="${TAG#v}"
           echo "ver=${VER}" >> "${GITHUB_OUTPUT}"
           echo "APP_VERSION=${VER}" >> "${GITHUB_ENV}"
@@ -98,6 +126,8 @@ jobs:
       - name: Dependencies
         run: flutter pub get
 
+      # 签名是可选项：配了 secrets 就出正式签名的包；
+      # 没配就退回 debug 签名（Gradle 侧已有回退），不让整个构建失败。
       - name: Configure Android release signing
         env:
           B64: ${{ secrets.ANDROID_SIGNING_KEY_BASE64 }}
@@ -107,8 +137,8 @@ jobs:
         run: |
           set -e
           if [ -z "$B64" ] || [ -z "$STORE_PW" ] || [ -z "$KEY_PW" ] || [ -z "$ALIAS" ]; then
-            echo "::error::缺少发布签名 Secret。请在仓库 Settings → Secrets and variables → Actions 中配置：ANDROID_SIGNING_KEY_BASE64、ANDROID_KEYSTORE_PASSWORD、ANDROID_KEY_PASSWORD、ANDROID_KEY_ALIAS（说明见 android/key.properties.example）。"
-            exit 1
+            echo "::warning::未配置签名 Secret，本次产出使用 debug 签名。debug 签名的 APK 无法覆盖安装正式签名的版本。要发布正式包请在 Settings → Secrets and variables → Actions 配置：ANDROID_SIGNING_KEY_BASE64、ANDROID_KEYSTORE_PASSWORD、ANDROID_KEY_PASSWORD、ANDROID_KEY_ALIAS（说明见 android/key.properties.example）。"
+            exit 0
           fi
           echo "$B64" | base64 -d > android/upload-keystore.jks
           printf '%s\n' \
@@ -117,9 +147,6 @@ jobs:
             "keyAlias=${ALIAS}" \
             "storeFile=upload-keystore.jks" \
             > android/key.properties
-
-      - name: Accept Android licenses
-        run: yes | flutter doctor --android-licenses || true
 
       - name: Build APK
         run: flutter build apk --release --build-name="${{ steps.version.outputs.ver }}" --build-number="${{ github.run_number }}"
@@ -151,17 +178,18 @@ jobs:
         run: |
           set -e
           cd release-assets
-          mv -f app-release.apk "accounts_manager-${{ github.ref_name }}.apk"
+          mv -f app-release.apk "accounts_manager-${RELEASE_TAG}.apk"
           ls -la
 
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_name }}
-          name: ${{ github.ref_name }}
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: ${{ env.RELEASE_TAG }}
           generate_release_notes: true
           files: |
             release-assets/*.zip
             release-assets/*.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
