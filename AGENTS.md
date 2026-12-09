@@ -40,10 +40,14 @@ git grep -n -i -E '你的域名|192\.168\.|10\.[0-9]+\.[0-9]+\.[0-9]+|AKIA[0-9A-
 
 ### 已经混进历史了怎么办
 
-只能重写历史 + 强制推送：
+只能重写历史 + 强制推送（把 `你的域名` 换成要清除的串，建议先用
+`git log --all -S'你的域名'` 确认影响范围）：
 
 ```bash
-git filter-branch --tree-filter 'sh ../rewrite_host.sh' --tag-name-filter cat -- --all
+git filter-branch --tree-filter \
+  "git grep -l -I '你的域名' | xargs -r sed -i 's|你的域名|s3.example.com|g'" \
+  --tag-name-filter cat -- --all
+
 git for-each-ref --format='%(refname)' refs/original/ | xargs -n1 git update-ref -d
 git reflog expire --expire=now --all && git gc --prune=now
 git push --force origin master && git push --force origin --tags
