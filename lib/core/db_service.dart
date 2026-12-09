@@ -43,38 +43,18 @@ class DbService {
 
   /// 打开后立刻验证一次「真的能写」，不能写就先尝试自愈。
   ///
-  /// 背景：数据库文件被外部改写/还原/替换后（备份工具、同步盘、杀软恢复、
-  /// 其它进程直接写入），已打开的连接或之后新建的连接会持续以
+  /// 背景：数据库开出来是只读时（文件被外部改写/还原/替换，或本进程对数据目录
+  /// 没有写权限——被沙箱化时很常见），之后每次写都会以
   /// `SQLiteException(8) attempt to write a readonly database` 失败，
-  /// 但文件本身的 ACL、磁盘空间、Defender 都完全正常，容易误判成权限问题。
-  /// 处理办法是把文件「复制成新文件再换回来」，用新的 inode/文件身份重开连接。
+  /// 但文件本身的 ACL、磁盘空间、Defender 往往都完全正常。
+  /// 这里复用与写入重试相同的三级自愈：内存日志 → 换文件身份 → 报错。
   void _ensureWritable() {
-    if (canWrite) return;
-    _refreshFileIdentity();
-    if (!canWrite) {
-      throw StateError(
-        '数据库不可写（SQLite readonly）。路径：$_dbPath\n'
-        '请关闭本程序后，把该文件复制一份到别处备份，再重新打开本程序。',
-      );
-    }
-  }
-
-  /// 用一个立即回滚的写事务探测写能力。不会留下任何数据变更。
-  bool get canWrite {
-    final d = _db;
-    if (d == null) return false;
-    try {
-      d.execute('BEGIN IMMEDIATE;');
-      d.execute('ROLLBACK;');
-      return true;
-    } on SqliteException {
-      try {
-        d.execute('ROLLBACK;');
-      } catch (_) {}
-      return false;
-    } catch (_) {
-      return false;
-    }
+    if (_probeWrite()) return;
+    if (_recoverForWrite()) return;
+    throw StateError(
+      '数据库不可写（SQLite readonly）。路径：$_dbPath\n'
+      '请关闭本程序后，把该文件复制一份到别处备份，再重新打开本程序。',
+    );
   }
 
   /// 复制→删除→改名，给数据库换一个新的文件身份，然后重开连接。
@@ -195,17 +175,98 @@ ON CONFLICT(guid) DO UPDATE SET
       write();
     } on SqliteException catch (e) {
       if (!_isTransient(e)) rethrow;
-      // 争用没在 busy_timeout 内解开，或连接已处于 readonly/DBMOVED 状态：
-      // 刷新文件身份重开一次再试，避免整次操作直接失败。
-      _refreshFileIdentity();
-      write();
+      if (_recoverForWrite()) {
+        write();
+        return;
+      }
+      final report = _diagnosisText;
+      // 同时落一份到文件：用户不方便复制时，开发机可直接读取。
+      // 写两处——万一本进程对数据目录没有写权限（沙箱化时常见的症状），
+      // 临时目录通常还是可写的。
+      final stamp = DateTime.now().toIso8601String();
+      final body = '$stamp\n$report\n';
+      final targets = <String>[
+        if (_dbPath != null) '$_dbPath.diagnosis.txt',
+        p.join(Directory.systemTemp.path, 'accounts_manager_db_diagnosis.txt'),
+      ];
+      for (final t in targets) {
+        try {
+          File(t).writeAsStringSync(body);
+        } catch (_) {/* 写不了就换下一个 */}
+      }
+      throw StateError(report);
     }
   }
 
-  /// busy / locked / readonly 都属于「连接状态问题」，重开连接往往能过去。
+  /// busy / locked / readonly 都属于「连接或文件状态问题」。
   static bool _isTransient(SqliteException e) {
     final primary = e.extendedResultCode & 0xff;
     return primary == 5 /*BUSY*/ || primary == 6 /*LOCKED*/ || primary == 8 /*READONLY*/;
+  }
+
+  /// 依次尝试三种救法，任一生效即返回 true：
+  ///  1) 换成内存日志：journal 文件建不出来时（目录不可写、被杀软拦住）绕开它
+  ///  2) 刷新文件身份后重开连接：文件被外部改写/还原后的 DBMOVED 一类
+  ///  3) 都不行则返回 false，由上层带着诊断信息报错
+  bool _recoverForWrite() {
+    // 1) 内存日志
+    try {
+      _db?.execute('PRAGMA journal_mode = MEMORY;');
+      if (_probeWrite()) return true;
+    } catch (_) {/* 继续尝试下一种 */}
+
+    // 2) 换文件身份
+    _refreshFileIdentity();
+    if (_probeWrite()) return true;
+
+    return false;
+  }
+
+  /// 用一个立即回滚的写事务探测写能力（不会留下数据变更）。
+  bool _probeWrite() {
+    final d = _db;
+    if (d == null) return false;
+    try {
+      d.execute('BEGIN IMMEDIATE;');
+      d.execute('ROLLBACK;');
+      return true;
+    } catch (_) {
+      try {
+        d.execute('ROLLBACK;');
+      } catch (_) {}
+      return false;
+    }
+  }
+
+  /// 写失败时附在错误里的现场信息，方便一次性定位。
+  String get _diagnosisText {
+    final path = _dbPath ?? '(未知)';
+    String pragma(String sql) {
+      try {
+        return '${_db?.select(sql).first.values.first}';
+      } catch (e) {
+        return '查询失败($e)';
+      }
+    }
+
+    final dirOk = () {
+      try {
+        final f = File('$path.writecheck-${DateTime.now().microsecondsSinceEpoch}');
+        f.writeAsStringSync('x');
+        f.deleteSync();
+        return '可写';
+      } catch (e) {
+        return '不可写($e)';
+      }
+    }();
+
+    return '数据库写入失败\n'
+        '路径: $path\n'
+        '目录: $dirOk\n'
+        'journal_mode: ${pragma('PRAGMA journal_mode')}\n'
+        'query_only: ${pragma('PRAGMA query_only')}\n'
+        'sqlite 版本: ${sqlite3.version.libVersion}\n'
+        '写法：关掉程序后把该 .db 复制到别处备份，再重新打开。';
   }
 }
 
