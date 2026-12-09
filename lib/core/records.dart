@@ -155,24 +155,43 @@ class AccountFolder {
     required this.id,
     required this.name,
     required this.sortIndex,
+    this.color,
   });
 
   final String id;
   final String name;
   final int sortIndex;
 
-  AccountFolder copyWith({String? name, int? sortIndex}) => AccountFolder(
+  /// 文件夹强调色（ARGB 整数）。null = 使用主题默认色。
+  ///
+  /// 只在设置过时才写入 JSON，旧数据读进来就是 null，不会因为新增字段而失配。
+  final int? color;
+
+  AccountFolder copyWith({
+    String? name,
+    int? sortIndex,
+    int? color,
+    bool clearColor = false,
+  }) =>
+      AccountFolder(
         id: id,
         name: name ?? this.name,
         sortIndex: sortIndex ?? this.sortIndex,
+        color: clearColor ? null : (color ?? this.color),
       );
 
-  Map<String, Object?> toJson() => {'id': id, 'name': name, 'sortIndex': sortIndex};
+  Map<String, Object?> toJson() => {
+        'id': id,
+        'name': name,
+        'sortIndex': sortIndex,
+        if (color != null) 'color': color,
+      };
 
   static AccountFolder fromJson(Map<String, Object?> j) => AccountFolder(
         id: j['id']!.toString(),
         name: (j['name'] ?? '').toString(),
         sortIndex: (j['sortIndex'] as num?)?.toInt() ?? 0,
+        color: (j['color'] as num?)?.toInt(),
       );
 }
 

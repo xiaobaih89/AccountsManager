@@ -74,6 +74,12 @@ class _NotesPageState extends State<NotesPage> {
     }
   }
 
+  /// 斑马纹底色：奇数行加一层极淡的中性色，方便长列表横向对齐。
+  Color? _stripeTint(int index) {
+    if (index.isEven) return null;
+    return Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.035);
+  }
+
   Future<void> _showConflictDialog(PrivateNote n) async {
     showDialog<void>(
       context: context,
@@ -204,6 +210,7 @@ class _NotesPageState extends State<NotesPage> {
                         final n = items[i];
                         final warn = conflicts.contains(n.guid);
                         return ListTile(
+                          tileColor: _stripeTint(i),
                           leading: Icon(n.isPinned ? Icons.push_pin : Icons.lock),
                           title: Text(n.title.isEmpty ? '(未命名)' : n.title),
                           subtitle: Text(daysAgoText(n.updatedAt)),
@@ -421,3 +428,4 @@ class _NoteEditorDialogState extends State<_NoteEditorDialog> {
     );
   }
 }
+

@@ -372,15 +372,32 @@ class VaultRepository {
     );
   }
 
-  Future<AccountFolder> createFolder(String name) async {
+  Future<AccountFolder> createFolder(String name, {int? color}) async {
     final trimmed = name.trim();
     if (trimmed.isEmpty) throw StateError('文件夹名不能为空');
     final id = _uuid.v4();
     final next = folders.isEmpty ? 1 : folders.map((f) => f.sortIndex).reduce(math.max) + 1;
-    final folder = AccountFolder(id: id, name: trimmed, sortIndex: next);
+    final folder = AccountFolder(id: id, name: trimmed, sortIndex: next, color: color);
     folders = [...folders, folder];
     await _saveFolders();
     return folder;
+  }
+
+  /// 设置文件夹颜色。[color] 为 null 表示恢复默认（无强调色）。
+  Future<void> setFolderColor(String id, int? color) async {
+    var changed = false;
+    folders = [
+      for (final f in folders)
+        if (f.id == id && f.color != color)
+          () {
+            changed = true;
+            return f.copyWith(color: color, clearColor: color == null);
+          }()
+        else
+          f,
+    ];
+    if (!changed) return;
+    await _saveFolders();
   }
 
   Future<void> renameFolder(String id, String name) async {

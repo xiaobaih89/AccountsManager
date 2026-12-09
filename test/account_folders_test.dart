@@ -98,6 +98,28 @@ void main() {
       expect(() => vault.createFolder('   '), throwsStateError);
     });
 
+    test('文件夹颜色：可设置、可恢复默认、落盘后仍在', () async {
+      final (_, vault) = await openVault('color1');
+      final f = await vault.createFolder('带色');
+      expect(f.color, isNull, reason: '默认不带颜色');
+
+      await vault.setFolderColor(f.id, 0xFF1E88E5);
+      await vault.reloadFromDb();
+      expect(vault.folders.single.color, 0xFF1E88E5);
+
+      // 恢复默认：字段要真的消失，而不是写成 0
+      await vault.setFolderColor(f.id, null);
+      await vault.reloadFromDb();
+      expect(vault.folders.single.color, isNull);
+    });
+
+    test('没有 color 字段的旧文件夹记录读进来是 null', () {
+      final legacy = AccountFolder.fromJson({'id': 'x', 'name': '旧', 'sortIndex': 1});
+      expect(legacy.color, isNull);
+      // 未设置颜色时不写 color 键，避免旧版本读到未知字段
+      expect(legacy.toJson().containsKey('color'), isFalse);
+    });
+
     test('删除文件夹后账号退回未分类，账号本身不丢', () async {
       final (_, vault) = await openVault('c');
       final folder = await vault.createFolder('临时');

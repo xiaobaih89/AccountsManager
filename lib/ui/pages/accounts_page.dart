@@ -354,7 +354,7 @@ class _AccountsPageState extends State<AccountsPage> {
       physics: const AlwaysScrollableScrollPhysics(),
       itemCount: items.length,
       separatorBuilder: (_, __) => const Divider(height: 1),
-      itemBuilder: (context, i) => _accountTile(items[i]),
+      itemBuilder: (context, i) => _accountTile(items[i], stripe: i),
     );
   }
 
@@ -373,7 +373,7 @@ class _AccountsPageState extends State<AccountsPage> {
       onReorderItem: (oldIndex, newIndex) => _onReorder(rows, oldIndex, newIndex),
       itemBuilder: (context, i) {
         final row = rows[i];
-        final tile = row.account != null ? _accountTile(row.account!) : _folderTile(row);
+        final tile = row.account != null ? _accountTile(row.account!, stripe: row.stripe) : _folderTile(row);
         return KeyedSubtree(key: ValueKey(row.key), child: _wrapDrag(context, i, tile));
       },
     );
@@ -391,12 +391,13 @@ class _AccountsPageState extends State<AccountsPage> {
   List<_AccountRow> _buildRows() {
     final vault = widget.state.vault;
     final rows = <_AccountRow>[];
+    // 每个分组内单独计数：分组标题不参与交替，组内从默认背景重新开始。
     for (final f in vault.folders) {
       final items = _inFolder(f.id);
       rows.add(_AccountRow.folder(f, items.length));
       if (!_collapsed.contains(f.id)) {
-        for (final a in items) {
-          rows.add(_AccountRow.account(a));
+        for (var i = 0; i < items.length; i++) {
+          rows.add(_AccountRow.account(items[i], stripe: i));
         }
       }
     }
@@ -404,13 +405,13 @@ class _AccountsPageState extends State<AccountsPage> {
     if (vault.folders.isNotEmpty) {
       rows.add(_AccountRow.uncategorized(uncategorized.length));
       if (!_collapsed.contains(_kUncatKey)) {
-        for (final a in uncategorized) {
-          rows.add(_AccountRow.account(a));
+        for (var i = 0; i < uncategorized.length; i++) {
+          rows.add(_AccountRow.account(uncategorized[i], stripe: i));
         }
       }
     } else {
-      for (final a in uncategorized) {
-        rows.add(_AccountRow.account(a));
+      for (var i = 0; i < uncategorized.length; i++) {
+        rows.add(_AccountRow.account(uncategorized[i], stripe: i));
       }
     }
     return rows;
@@ -463,13 +464,22 @@ class _AccountsPageState extends State<AccountsPage> {
     final key = folder?.id ?? _kUncatKey;
     final collapsed = _collapsed.contains(key);
     final name = folder?.name ?? '未分类';
+    final scheme = Theme.of(context).colorScheme;
+    final accent = folder?.color == null ? null : Color(folder!.color!);
+    final background = accent == null
+        ? scheme.surfaceContainerHighest.withValues(alpha: 0.45)
+        : accent.withValues(alpha: 0.14);
     return Container(
-      color: Theme.of(context).colorScheme.surfaceContainerHighest.withValues(alpha: 0.45),
+      decoration: BoxDecoration(
+        color: background,
+        // 左侧色条：即使折叠、或颜色很淡，也能一眼区分分组。
+        border: accent == null ? null : Border(left: BorderSide(color: accent, width: 4)),
+      ),
       child: ListTile(
         dense: true,
         leading: Icon(
           collapsed ? Icons.folder : Icons.folder_open,
-          color: Theme.of(context).colorScheme.primary,
+          color: accent ?? scheme.primary,
         ),
         title: Text(name, style: const TextStyle(fontWeight: FontWeight.w600)),
         subtitle: Text('${row.count} 项'),
@@ -491,10 +501,12 @@ class _AccountsPageState extends State<AccountsPage> {
               PopupMenuButton<String>(
                 onSelected: (v) async {
                   if (v == 'rename') await _renameFolder(folder);
+                  if (v == 'color') await _pickFolderColor(folder);
                   if (v == 'delete') await _deleteFolder(folder);
                 },
                 itemBuilder: (_) => const [
                   PopupMenuItem(value: 'rename', child: Text('重命名')),
+                  PopupMenuItem(value: 'color', child: Text('设置颜色…')),
                   PopupMenuItem(value: 'delete', child: Text('删除文件夹（账号不删）')),
                 ],
               ),
@@ -504,10 +516,91 @@ class _AccountsPageState extends State<AccountsPage> {
     );
   }
 
-  Widget _accountTile(AccountRecord a) {
+  /// 可选颜色。用饱和中间调，浅色/深色主题下都能看清。
+  static const List<int> _kFolderPalette = <int>[
+    0xFFE53935, // 红
+    0xFFFB8C00, // 橙
+    0xFFFDD835, // 黄
+    0xFF43A047, // 绿
+    0xFF00ACC1, // 青
+    0xFF1E88E5, // 蓝
+    0xFF8E24AA, // 紫
+    0xFF6D4C41, // 棕
+  ];
+
+  /// 返回 null=取消，-1=恢复默认，其余为颜色值。
+  Future<void> _pickFolderColor(AccountFolder f) async {
+    final picked = await showDialog<int>(
+      context: context,
+      builder: (dialogContext) {
+        final current = f.color;
+        return AlertDialog(
+          title: Text('「${f.name}」颜色'),
+          content: SizedBox(
+            width: 320,
+            child: Wrap(
+              spacing: 12,
+              runSpacing: 12,
+              children: [
+                for (final c in _kFolderPalette)
+                  InkWell(
+                    onTap: () => Navigator.pop(dialogContext, c),
+                    customBorder: const CircleBorder(),
+                    child: Container(
+                      width: 44,
+                      height: 44,
+                      decoration: BoxDecoration(
+                        color: Color(c),
+                        shape: BoxShape.circle,
+                        border: Border.all(
+                          color: current == c
+                              ? Theme.of(dialogContext).colorScheme.onSurface
+                              : Colors.transparent,
+                          width: 3,
+                        ),
+                      ),
+                      child: current == c
+                          ? const Icon(Icons.check, color: Colors.white, size: 20)
+                          : null,
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, -1),
+              child: const Text('恢复默认'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('取消'),
+            ),
+          ],
+        );
+      },
+    );
+    if (picked == null || !mounted) return;
+    await _runFolderOp(
+      '设置文件夹颜色',
+      () => widget.state.vault.setFolderColor(f.id, picked == -1 ? null : picked),
+    );
+  }
+
+  /// 斑马纹底色：奇数行加一层极淡的中性色。
+  ///
+  /// 用 onSurface 而不是写死灰色，浅色/深色主题下都能自然融入；
+  /// 透明度很低（3.5%），只起"引导视线横向对齐"的作用，不抢内容。
+  Color? _stripeTint(int stripe) {
+    if (stripe.isEven) return null;
+    return Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.035);
+  }
+
+  Widget _accountTile(AccountRecord a, {int stripe = 0}) {
     final conflicts = widget.state.cloudConflictGuids;
     final warn = conflicts.contains(a.guid);
     return ListTile(
+      tileColor: _stripeTint(stripe),
       title: Text(a.title.isEmpty ? '(未命名)' : a.title),
       subtitle: Text('${a.username}  ·  ${daysAgoText(a.updatedAt)}'),
       leading: Icon(a.isPinned ? Icons.push_pin : Icons.vpn_key),
@@ -1097,14 +1190,16 @@ class _AccountEditorDialogState extends State<_AccountEditorDialog> {
 class _AccountRow {
   _AccountRow.folder(AccountFolder this.folder, this.count)
       : account = null,
-        isUncategorizedHeader = false;
+        isUncategorizedHeader = false,
+        stripe = 0;
 
   _AccountRow.uncategorized(this.count)
       : folder = null,
         account = null,
-        isUncategorizedHeader = true;
+        isUncategorizedHeader = true,
+        stripe = 0;
 
-  _AccountRow.account(AccountRecord this.account)
+  _AccountRow.account(AccountRecord this.account, {this.stripe = 0})
       : folder = null,
         count = 0,
         isUncategorizedHeader = false;
@@ -1113,6 +1208,10 @@ class _AccountRow {
   final AccountRecord? account;
   final bool isUncategorizedHeader;
   final int count;
+
+  /// 该账号在所属分组内的序号（0 起），用于斑马纹：偶数行保持默认背景，
+  /// 奇数行加一层很淡的底色，长列表横向对齐时不容易串行。
+  final int stripe;
 
   String get key {
     final f = folder;
@@ -1167,3 +1266,4 @@ class _FolderNameDialogState extends State<_FolderNameDialog> {
     );
   }
 }
+
