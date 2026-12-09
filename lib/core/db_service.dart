@@ -173,12 +173,20 @@ ON CONFLICT(guid) DO UPDATE SET
 
     try {
       write();
+      return;
     } on SqliteException catch (e) {
       if (!_isTransient(e)) rethrow;
-      if (_recoverForWrite()) {
+    }
+
+    if (_recoverForWrite()) {
+      // 自愈后重试一次；再失败就不再冒泡原始异常，改为落盘诊断 + 明确报错。
+      try {
         write();
         return;
-      }
+      } on SqliteException catch (_) {/* 落到下面的诊断 */}
+    }
+
+    {
       final report = _diagnosisText;
       // 同时落一份到文件：用户不方便复制时，开发机可直接读取。
       // 写两处——万一本进程对数据目录没有写权限（沙箱化时常见的症状），
@@ -204,30 +212,115 @@ ON CONFLICT(guid) DO UPDATE SET
     return primary == 5 /*BUSY*/ || primary == 6 /*LOCKED*/ || primary == 8 /*READONLY*/;
   }
 
-  /// 依次尝试三种救法，任一生效即返回 true：
-  ///  1) 换成内存日志：journal 文件建不出来时（目录不可写、被杀软拦住）绕开它
-  ///  2) 刷新文件身份后重开连接：文件被外部改写/还原后的 DBMOVED 一类
-  ///  3) 都不行则返回 false，由上层带着诊断信息报错
+  /// 依次尝试几种救法，任一生效即返回 true：
+  ///  1) 关掉重开连接：连接被"污染"时最轻的解法，不动文件
+  ///  2) 换成内存日志：journal 文件建不出来时（目录不可写、被杀软拦住）绕开它
+  ///  3) 刷新文件身份后重开连接：文件被外部改写/还原后的 DBMOVED 一类
+  ///  4) 都不行则返回 false，由上层带着诊断信息报错
   bool _recoverForWrite() {
-    // 1) 内存日志
+    _reopenConnection();
+    if (_probeWrite()) return true;
+
     try {
       _db?.execute('PRAGMA journal_mode = MEMORY;');
       if (_probeWrite()) return true;
     } catch (_) {/* 继续尝试下一种 */}
 
-    // 2) 换文件身份
     _refreshFileIdentity();
+    if (_probeWrite()) return true;
+
+    _rebuildDatabase();
     if (_probeWrite()) return true;
 
     return false;
   }
 
-  /// 用一个立即回滚的写事务探测写能力（不会留下数据变更）。
+  /// 最后一道手段：把整个库重建成一个全新的文件。
+  ///
+  /// 用 ATTACH 把旧库的数据整表搬到新库，再替换原文件。数据不丢，
+  /// 但新文件不带旧文件的任何内部状态（页布局、锁信息、变更计数）。
+  void _rebuildDatabase() {
+    final path = _dbPath;
+    if (path == null) return;
+    final source = File(path);
+    if (!source.existsSync()) return;
+
+    final stamp = DateTime.now().microsecondsSinceEpoch;
+    final newPath = '$path.rebuild-$stamp';
+    Database? fresh;
+    try {
+      fresh = sqlite3.open(newPath);
+      fresh.execute('PRAGMA busy_timeout = 5000;');
+      _migrate(fresh);
+      fresh.execute("ATTACH DATABASE '${path.replaceAll("'", "''")}' AS old;");
+      fresh.execute('INSERT INTO main.records SELECT * FROM old.records;');
+      fresh.execute('DETACH DATABASE old;');
+      fresh.dispose();
+      fresh = null;
+
+      // 校验新库行数与旧库一致后再替换
+      final verify = sqlite3.open(newPath);
+      final newCount = verify.select('SELECT COUNT(*) AS n FROM records').first['n'] as int;
+      verify.dispose();
+      _db?.dispose();
+      final oldDb = sqlite3.open(path);
+      final oldCount = oldDb.select('SELECT COUNT(*) AS n FROM records').first['n'] as int;
+      oldDb.dispose();
+      if (newCount != oldCount) {
+        File(newPath).deleteSync();
+        return;
+      }
+
+      _db = null;
+      source.deleteSync();
+      File(newPath).renameSync(path);
+      _db = sqlite3.open(path);
+      _db!.execute('PRAGMA busy_timeout = 5000;');
+    } catch (_) {
+      try {
+        fresh?.dispose();
+      } catch (_) {}
+      try {
+        final f = File(newPath);
+        if (f.existsSync()) f.deleteSync();
+      } catch (_) {}
+      try {
+        _db ??= sqlite3.open(path);
+      } catch (_) {}
+    }
+  }
+
+  void _reopenConnection() {
+    final path = _dbPath;
+    if (path == null) return;
+    try {
+      _db?.dispose();
+    } catch (_) {}
+    _db = null;
+    try {
+      _db = sqlite3.open(path);
+      _db!.execute('PRAGMA busy_timeout = 5000;');
+    } catch (_) {
+      _db = null;
+    }
+  }
+
+  /// 用一个**真实改页**的写事务探测写能力，随后回滚（不留数据变更）。
+  ///
+  /// 注意：不能用 `BEGIN IMMEDIATE` 当探测——它只加锁、不落盘，
+  /// 在任何只读状态下都会成功，得到的是假阳性。
   bool _probeWrite() {
     final d = _db;
     if (d == null) return false;
     try {
       d.execute('BEGIN IMMEDIATE;');
+      d.execute(
+        '''
+INSERT INTO records (guid, type, updated_at, deleted, nonce, ciphertext)
+VALUES ('__probe__', 'probe', 0, 1, x'00', x'00')
+ON CONFLICT(guid) DO UPDATE SET type=excluded.type;
+''',
+      );
       d.execute('ROLLBACK;');
       return true;
     } catch (_) {
@@ -260,9 +353,28 @@ ON CONFLICT(guid) DO UPDATE SET
       }
     }();
 
+    // 决定性信息：在【本进程内】另开一条全新连接，能否真实写入。
+    // 能写 → 原连接被污染，重开即可；不能写 → 本进程对该路径无写权限。
+    final fresh = () {
+      try {
+        final d2 = sqlite3.open(path);
+        d2.execute('BEGIN IMMEDIATE;');
+        d2.execute(
+          "INSERT INTO records (guid,type,updated_at,deleted,nonce,ciphertext) "
+          "VALUES ('__probe2__','probe',0,1,x'00',x'00');",
+        );
+        d2.execute('ROLLBACK;');
+        d2.dispose();
+        return 'OK';
+      } catch (e) {
+        return 'FAIL($e)';
+      }
+    }();
+
     return '数据库写入失败\n'
         '路径: $path\n'
         '目录: $dirOk\n'
+        '本进程新连接写入: $fresh\n'
         'journal_mode: ${pragma('PRAGMA journal_mode')}\n'
         'query_only: ${pragma('PRAGMA query_only')}\n'
         'sqlite 版本: ${sqlite3.version.libVersion}\n'

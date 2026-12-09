@@ -1,18 +1,51 @@
 // ignore_for_file: avoid_print
-// 对【真实】数据库文件做零写入探测：BEGIN IMMEDIATE + ROLLBACK，不改任何数据。
+// 对【真实】数据库做真实写入探测：BEGIN IMMEDIATE + INSERT 探针行 + ROLLBACK。
+// BEGIN IMMEDIATE 本身不落盘，所以只有真正改页才能暴露只读问题。
 //
 //   dart run tool/probe_real_db.dart
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:path/path.dart' as p;
 import 'package:sqlite3/sqlite3.dart';
+
+const createProbe = '''
+INSERT INTO records (guid, type, updated_at, deleted, nonce, ciphertext)
+VALUES (?, ?, ?, ?, ?, ?)
+ON CONFLICT(guid) DO UPDATE SET
+  type=excluded.type,
+  updated_at=excluded.updated_at,
+  deleted=excluded.deleted,
+  nonce=excluded.nonce,
+  ciphertext=excluded.ciphertext;
+''';
+
+void tryWrite(Database db, String label) {
+  try {
+    db.execute('BEGIN IMMEDIATE;');
+    db.execute(createProbe, [
+      '__probe__',
+      'probe',
+      DateTime.now().millisecondsSinceEpoch,
+      0,
+      Uint8List.fromList(List.filled(12, 0)),
+      Uint8List.fromList(List.filled(16, 0)),
+    ]);
+    db.execute('ROLLBACK;');
+    print('$label 真实写入: OK');
+  } catch (e) {
+    print('$label 真实写入: FAIL $e');
+    try {
+      db.execute('ROLLBACK;');
+    } catch (_) {}
+  }
+}
 
 void main() {
   final appData = Platform.environment['APPDATA'] ?? '';
   final dir = p.join(appData, 'cn.zhuzijun', 'accounts_manager');
   final path = p.join(dir, 'accounts_e8366466fe4ea675.db');
   print('目标: $path');
-  print('存在: ${File(path).existsSync()}');
   print('sqlite: ${sqlite3.version.libVersion}');
 
   // 目录写测试
@@ -26,43 +59,28 @@ void main() {
   }
 
   final db = sqlite3.open(path);
-  print('打开: OK');
+  print('journal_mode = ${db.select('PRAGMA journal_mode').first.values.first}');
+  print('query_only   = ${db.select('PRAGMA query_only').first.values.first}');
 
-  void dump(String label, String sql) {
-    try {
-      final r = db.select(sql);
-      print('$label = ${r.first.values.first}');
-    } catch (e) {
-      print('$label 失败: $e');
-    }
+  tryWrite(db, '[默认 delete 日志]');
+
+  try {
+    db.execute('PRAGMA journal_mode = MEMORY;');
+    print('切到 MEMORY: ${db.select('PRAGMA journal_mode').first.values.first}');
+    tryWrite(db, '[MEMORY 日志]');
+  } catch (e) {
+    print('切 MEMORY 失败: $e');
   }
 
-  dump('journal_mode', 'PRAGMA journal_mode');
-  dump('query_only  ', 'PRAGMA query_only');
-  dump('locking_mode', 'PRAGMA locking_mode');
-  dump('记录数', 'SELECT COUNT(*) FROM records');
-
-  // 关键：写事务
   try {
-    db.execute('BEGIN IMMEDIATE;');
-    print('BEGIN IMMEDIATE: OK');
-    db.execute('ROLLBACK;');
-    print('ROLLBACK: OK  → 该文件可写');
+    db.execute('PRAGMA journal_mode = TRUNCATE;');
+    print('切到 TRUNCATE: ${db.select('PRAGMA journal_mode').first.values.first}');
+    tryWrite(db, '[TRUNCATE 日志]');
+    db.execute('PRAGMA journal_mode = DELETE;');
   } catch (e) {
-    print('BEGIN IMMEDIATE: FAIL $e');
-    try {
-      db.execute('ROLLBACK;');
-    } catch (_) {}
-    // 试试内存日志
-    try {
-      db.execute('PRAGMA journal_mode = MEMORY;');
-      db.execute('BEGIN IMMEDIATE;');
-      print('journal_mode=MEMORY 后 BEGIN IMMEDIATE: OK');
-      db.execute('ROLLBACK;');
-    } catch (e2) {
-      print('journal_mode=MEMORY 也失败: $e2');
-    }
+    print('切 TRUNCATE 失败: $e');
   }
 
   db.dispose();
 }
+
