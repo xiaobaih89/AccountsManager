@@ -51,6 +51,12 @@ class VaultRepository {
   /// 账号文件夹，按 [AccountFolder.sortIndex] 升序。
   List<AccountFolder> folders = [];
 
+  /// 上次 [reloadFromDb] 中解密失败的记录条数。
+  ///
+  /// 这类记录**不会**被删掉，只是暂时读不出来（密钥不匹配或数据损坏）。
+  /// 以前是静默跳过，用户只看到"数据没了"却没有任何线索，所以在界面上提示一句。
+  int undecryptableRows = 0;
+
   /// 文件夹清单存成**单条**记录：改名、排序都是一次原子覆盖，不必逐条更新，
   /// 也不会把一次拖拽拆成 N 条待同步记录。
   static const String kFolderListGuid = 'f0000000-0000-4000-8000-000000000001';
@@ -69,6 +75,7 @@ class VaultRepository {
     accounts = [];
     notes = [];
     folders = [];
+    undecryptableRows = 0;
     if (_keys == null) return;
     final key = syncKey;
 
@@ -94,7 +101,8 @@ class VaultRepository {
           accounts.add(AccountRecord.fromJson(jsonMap));
         }
       } catch (_) {
-        // Wrong key or corrupted record: ignore (treat as not decryptable).
+        // 密钥不匹配或数据损坏：这条读不出来，但**保留**在库里，只计数。
+        undecryptableRows++;
         continue;
       }
     }

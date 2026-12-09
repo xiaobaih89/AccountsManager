@@ -252,12 +252,40 @@ class _AccountsPageState extends State<AccountsPage> {
               child: searching ? _buildSearchResults() : _buildGroupedList(),
             ),
           ),
+          if (widget.state.vault.undecryptableRows > 0) _undecryptableBanner(),
         ],
       ),
     );
   }
 
   // ── 列表构建 ────────────────────────────────────────────────────
+
+  /// 有记录解密失败时的提示条。
+  ///
+  /// 这类记录仍在库里（没被删），但当前密钥读不出来。以前完全静默，
+  /// 用户只看到"数据少了几条"，无从判断是同步吃了还是解不开。
+  Widget _undecryptableBanner() {
+    final n = widget.state.vault.undecryptableRows;
+    return Material(
+      color: Theme.of(context).colorScheme.errorContainer,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        child: Row(
+          children: [
+            Icon(Icons.lock_outline, size: 18, color: Theme.of(context).colorScheme.onErrorContainer),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                '有 $n 条记录无法用当前主密码解密，已保留在库中未删除。'
+                '若刚切换过主密码或从云端拉取，可尝试重新同步。',
+                style: TextStyle(fontSize: 12, color: Theme.of(context).colorScheme.onErrorContainer),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 
   /// 旧版排序：置顶 → 常用次数 → 最近使用 → 最近修改。
   /// 文件夹内所有 sortIndex 都是 0（从未手动排过）时沿用它，保证老用户
@@ -390,11 +418,19 @@ class _AccountsPageState extends State<AccountsPage> {
     }
 
     // 被折叠的分组其账号不在 rows 里，保持原样：applyLayout 只动列出的 guid。
-    await widget.state.vault.applyLayout(
-      folderOrder: folderOrder,
-      accountsByFolder: byFolder,
-    );
-    await widget.state.reload();
+    try {
+      await widget.state.vault.applyLayout(
+        folderOrder: folderOrder,
+        accountsByFolder: byFolder,
+      );
+      await widget.state.reload();
+      if (mounted) setState(() {});
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('调整顺序失败：$e'), duration: const Duration(seconds: 6)),
+      );
+    }
   }
 
   Widget _folderTile(_AccountRow row) {
@@ -546,30 +582,30 @@ class _AccountsPageState extends State<AccountsPage> {
         ],
       ),
     );
-    if (chosen == null) return;
-    await widget.state.vault.moveAccountToFolder(
-      a.guid,
-      chosen == _kUncatKey ? null : chosen,
+    if (chosen == null || !mounted) return;
+    await _runFolderOp(
+      '移动到文件夹',
+      () => widget.state.vault.moveAccountToFolder(
+        a.guid,
+        chosen == _kUncatKey ? null : chosen,
+      ),
     );
-    await widget.state.reload();
   }
 
   Future<void> _createFolder() async {
     final name = await _askFolderName('新建文件夹');
-    if (name == null) return;
-    await widget.state.vault.createFolder(name);
-    await widget.state.reload();
+    if (name == null || !mounted) return;
+    await _runFolderOp('新建文件夹', () => widget.state.vault.createFolder(name));
   }
 
   Future<void> _renameFolder(AccountFolder f) async {
     final name = await _askFolderName('重命名文件夹', initial: f.name);
-    if (name == null) return;
-    await widget.state.vault.renameFolder(f.id, name);
-    await widget.state.reload();
+    if (name == null || !mounted) return;
+    await _runFolderOp('重命名文件夹', () => widget.state.vault.renameFolder(f.id, name));
   }
 
   Future<void> _deleteFolder(AccountFolder f) async {
-    if (!context.mounted) return;
+    if (!mounted) return;
     final ok = await showDialog<bool>(
           context: context,
           builder: (dialogContext) => AlertDialog(
@@ -582,33 +618,32 @@ class _AccountsPageState extends State<AccountsPage> {
           ),
         ) ??
         false;
-    if (!ok) return;
-    await widget.state.vault.deleteFolder(f.id);
-    await widget.state.reload();
+    if (!ok || !mounted) return;
+    await _runFolderOp('删除文件夹', () => widget.state.vault.deleteFolder(f.id));
+  }
+
+  /// 统一执行文件夹写操作：成功后 reload + setState，失败**必须把错误显示出来**。
+  ///
+  /// 之前这里是裸 await：release 下 assert 不生效、异常又被事件循环吞掉，
+  /// 表现就是「点了没反应」——用户完全看不到发生了什么。
+  Future<void> _runFolderOp(String label, Future<void> Function() op) async {
+    try {
+      await op();
+      await widget.state.reload();
+      if (mounted) setState(() {});
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('$label失败：$e'), duration: const Duration(seconds: 6)),
+      );
+    }
   }
 
   Future<String?> _askFolderName(String title, {String initial = ''}) async {
-    final ctrl = TextEditingController(text: initial);
     final result = await showDialog<String>(
       context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: Text(title),
-        content: TextField(
-          controller: ctrl,
-          autofocus: true,
-          decoration: const InputDecoration(labelText: '文件夹名', border: OutlineInputBorder()),
-          onSubmitted: (v) => Navigator.pop(dialogContext, v),
-        ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('取消')),
-          FilledButton(
-            onPressed: () => Navigator.pop(dialogContext, ctrl.text),
-            child: const Text('确定'),
-          ),
-        ],
-      ),
+      builder: (_) => _FolderNameDialog(title: title, initial: initial),
     );
-    ctrl.dispose();
     final trimmed = result?.trim() ?? '';
     return trimmed.isEmpty ? null : trimmed;
   }
@@ -1043,5 +1078,51 @@ class _AccountRow {
     if (f != null) return 'folder:${f.id}';
     if (isUncategorizedHeader) return 'folder:__uncategorized';
     return 'account:${account!.guid}';
+  }
+}
+
+/// 新建 / 重命名文件夹的输入框。
+///
+/// 必须是独立的 StatefulWidget：如果把 TextEditingController 建在调用方，
+/// showDialog 返回时弹窗的退场动画还没结束，此时 dispose() 会让仍在重建的
+/// TextField 用到已销毁的 controller（A TextEditingController was used after
+/// being disposed），进而抛异常、后续的落库与刷新都不会执行——
+/// 表现就是「点确定没反应，文件夹建不出来」。
+class _FolderNameDialog extends StatefulWidget {
+  const _FolderNameDialog({required this.title, this.initial = ''});
+
+  final String title;
+  final String initial;
+
+  @override
+  State<_FolderNameDialog> createState() => _FolderNameDialogState();
+}
+
+class _FolderNameDialogState extends State<_FolderNameDialog> {
+  late final TextEditingController _ctrl = TextEditingController(text: widget.initial);
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  void _submit() => Navigator.pop(context, _ctrl.text);
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: Text(widget.title),
+      content: TextField(
+        controller: _ctrl,
+        autofocus: true,
+        decoration: const InputDecoration(labelText: '文件夹名', border: OutlineInputBorder()),
+        onSubmitted: (_) => _submit(),
+      ),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(context), child: const Text('取消')),
+        FilledButton(onPressed: _submit, child: const Text('确定')),
+      ],
+    );
   }
 }
