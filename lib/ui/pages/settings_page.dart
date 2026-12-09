@@ -75,6 +75,9 @@ class _SettingsPageState extends State<SettingsPage> {
           cancelLabel: '已取消同步',
         ),
       );
+      // 同步成功 = 本轮所有冲突都已按用户选择处理完，标记要一起清掉，
+      // 否则账号列表上的 ⚠️ 会一直留着，直到重启。
+      widget.state.clearCloudConflicts();
       if (!context.mounted) return;
       await widget.state.reload();
       if (!context.mounted) return;

@@ -298,6 +298,17 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// 完整同步（设置页「立即同步」）结束后调用：本轮枚举到的冲突都已处理，
+  /// 清空标记。
+  ///
+  /// 以前只有"单条解决"才会 remove，完整同步从不清理这个集合，
+  /// 于是账号/笔记上的 ⚠️ 图标一直留着，必须重启才消失。
+  void clearCloudConflicts() {
+    if (cloudConflictGuids.isEmpty) return;
+    cloudConflictGuids.clear();
+    notifyListeners();
+  }
+
   /// 仅下载云端并合并；返回的冲突 GUID 写入 [cloudConflictGuids]。
   Future<String?> runCloudDownloadOnly() async {
     if (!await isS3Configured) return null;
