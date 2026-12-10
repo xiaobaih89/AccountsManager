@@ -113,3 +113,14 @@ Desktop.ini
 **/xcuserdata/
 **/DerivedData/
 .cursor/
+
+# 编辑器与本地工作记录（个人配置，不入库）
+.vscode/
+.workbuddy/
+
+# 合并冲突残留
+*.orig
+*_BACKUP_*.dart
+*_BASE_*.dart
+*_LOCAL_*.dart
+*_REMOTE_*.dart
