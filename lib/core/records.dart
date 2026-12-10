@@ -27,6 +27,7 @@ class AccountRecord {
     required this.isPinned,
     required this.useCount,
     required this.lastUsedAt,
+    this.url = '',
     this.imageMd5,
     this.imageVaultEncB64,
     this.folderId,
@@ -36,13 +37,23 @@ class AccountRecord {
   final String guid;
   final int updatedAt;
 
-  final String title; // 网址/APP名
+  final String title; // 名称：网站名或 APP 名
   final String username;
   final String password;
   final String phone;
   final String email;
   final List<String> tags;
   final String remark;
+
+  /// 网址（登录页地址）。与 [title] 分开存：
+  ///
+  /// 老版本把网址和 APP 名混在 [title] 里，导致「打开链接」对纯 APP 名无反应、
+  /// 对「GitHub」这种名称又看不出该去哪。新版本拆成两个字段，[title] 只放显示
+  /// 名称（可为自动识别的网站名），[url] 只放可打开的地址。
+  ///
+  /// 旧记录没有这个键，读出为空串；此时 [linkText] 会回退到 [title]，
+  /// 保证升级后老数据仍能复制/打开链接。
+  final String url;
 
   final bool isPinned;
   final int useCount;
@@ -64,9 +75,14 @@ class AccountRecord {
   /// （置顶 → 常用 → 最近使用 → 最近修改），保证老用户升级后看到的顺序不变。
   final int sortIndex;
 
+  /// 供「复制链接 / 打开链接」使用的原文：优先新字段 [url]；
+  /// 老数据（url 为空）回退到 [title]——当年网址就存在 title 里。
+  String get linkText => url.trim().isNotEmpty ? url.trim() : title.trim();
+
   AccountRecord copyWith({
     int? updatedAt,
     String? title,
+    String? url,
     String? username,
     String? password,
     String? phone,
@@ -85,6 +101,7 @@ class AccountRecord {
       guid: guid,
       updatedAt: updatedAt ?? this.updatedAt,
       title: title ?? this.title,
+      url: url ?? this.url,
       username: username ?? this.username,
       password: password ?? this.password,
       phone: phone ?? this.phone,
@@ -119,6 +136,7 @@ class AccountRecord {
         'isPinned': isPinned,
         'useCount': useCount,
         'lastUsedAt': lastUsedAt,
+        if (url.isNotEmpty) 'url': url,
         if (imageMd5 != null) 'imageMd5': imageMd5,
         if (imageVaultEncB64 != null) 'imageVaultEncB64': imageVaultEncB64,
         if (folderId != null) 'folderId': folderId,
@@ -140,6 +158,8 @@ class AccountRecord {
       isPinned: json['isPinned'] == true,
       useCount: (json['useCount'] as num?)?.toInt() ?? 0,
       lastUsedAt: (json['lastUsedAt'] as num?)?.toInt(),
+      // 旧版本没有 url：读出为空，linkText 会自动回退到 title。
+      url: (json['url'] ?? '').toString(),
       imageMd5: json['imageMd5']?.toString(),
       imageVaultEncB64: json['imageVaultEncB64']?.toString(),
       // 旧版本没有这两个键：folderId 落空（未分类），sortIndex 为 0（沿用自动排序）。
