@@ -11,6 +11,7 @@ import '../../core/record_merge_conflict.dart';
 import '../../core/records.dart';
 import '../record_image_loader.dart';
 import '../time_utils.dart';
+import '../url_utils.dart';
 import '../widgets/cloud_sync_conflict_dialog.dart';
 import '../widgets/folder_dialogs.dart';
 import '../widgets/obscuring_text_field.dart';
@@ -49,6 +50,7 @@ class _AccountsPageState extends State<AccountsPage> {
       list = list.where((a) {
         final hay = [
           a.title,
+          a.url,
           a.username,
           a.phone,
           a.email,
@@ -108,6 +110,82 @@ class _AccountsPageState extends State<AccountsPage> {
     }
   }
 
+  /// 复制链接：链接不算敏感凭据，但仍走统一的复制提示。
+  ///
+  /// 返回 true 表示确实复制到了东西（详情页据此关闭面板）。
+  Future<bool> _copyLink(String text) async {
+    final url = extractUrl(text);
+    if (url == null) {
+      if (mounted) _showCopyableError('这条记录没有可复制的网址');
+      return false;
+    }
+    await ClipboardGuard.copySensitive(url.toString());
+    final seconds = widget.state.settings.clipboardClearSeconds;
+    if (seconds > 0) {
+      Future.delayed(Duration(seconds: seconds), ClipboardGuard.clearIfOurs);
+    }
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('链接已复制（$seconds 秒后清空）')));
+    }
+    return true;
+  }
+
+  /// 在默认浏览器打开链接。返回 true 表示已经成功交给浏览器。
+  ///
+  /// 失败时给出**具体原因**（没填网址 / 识别不出 / 系统没有可用程序），
+  /// 而不是「点了没反应」。
+  Future<bool> _openLink(String text) async {
+    try {
+      final err = await openLinkOrError(text);
+      if (err == null) return true;
+      if (!mounted) return false;
+      _showCopyableError(err);
+      return false;
+    } catch (e) {
+      if (!mounted) return false;
+      _showCopyableError('打开链接失败：$e');
+      return false;
+    }
+  }
+
+  /// 复制密码并记录一次使用（列表行 / 菜单 / 详情面板共用）。
+  ///
+  /// 详情面板会先收起面板再调它，所以这里任何一步失败都必须自己提示，
+  /// 不能把异常抛给已关闭面板的调用方。
+  Future<void> _copyAndMarkPasswordUsed(AccountRecord a) async {
+    try {
+      await _copy('密码', a.password);
+    } catch (e) {
+      if (mounted) _showCopyableError('复制密码失败：$e');
+      return;
+    }
+    try {
+      await widget.state.vault.markAccountUsed(a);
+      await widget.state.reload();
+    } catch (e) {
+      if (mounted) _showCopyableError('已复制，但记录使用次数失败：$e');
+    }
+  }
+
+  /// [_copy] 的容错版本：失败时提示而不是抛异常。
+  Future<void> _copySafe(String label, String text) async {
+    try {
+      await _copy(label, text);
+    } catch (e) {
+      if (mounted) _showCopyableError('复制$label失败：$e');
+    }
+  }
+
+  /// [_copyLink] 的容错版本。
+  Future<void> _copyLinkSafe(String text) async {
+    try {
+      final ok = await _copyLink(text);
+      if (!ok && mounted) _showCopyableError('这条记录没有可复制的网址');
+    } catch (e) {
+      if (mounted) _showCopyableError('复制链接失败：$e');
+    }
+  }
+
   Future<void> _showConflictDialog(AccountRecord a) async {
     showDialog<void>(
       context: context,
@@ -156,6 +234,7 @@ class _AccountsPageState extends State<AccountsPage> {
     if (existing == null) {
       var created = await widget.state.vault.createAccount(
         title: result.title,
+        url: result.url,
         username: result.username,
         password: result.password,
         phone: result.phone,
@@ -175,6 +254,7 @@ class _AccountsPageState extends State<AccountsPage> {
     } else {
       await widget.state.vault.updateAccount(existing.copyWith(
         title: result.title,
+        url: result.url,
         username: result.username,
         password: result.password,
         phone: result.phone,
@@ -237,7 +317,7 @@ class _AccountsPageState extends State<AccountsPage> {
               controller: _searchCtrl,
               decoration: const InputDecoration(
                 prefixIcon: Icon(Icons.search),
-                hintText: '搜索：网址/APP名、账号、手机、邮箱、标签、备注',
+                hintText: '搜索：名称、网址、账号、手机、邮箱、标签、备注',
                 border: OutlineInputBorder(),
               ),
               onChanged: (_) {
@@ -539,15 +619,27 @@ class _AccountsPageState extends State<AccountsPage> {
   Widget _accountTile(AccountRecord a, {int stripe = 0}) {
     final conflicts = widget.state.cloudConflictGuids;
     final warn = conflicts.contains(a.guid);
-    final hasTitle = a.title.trim().isNotEmpty;
+    final scheme = Theme.of(context).colorScheme;
+    // 「网址/应用名」统一以 linkText 为准：填了网址就用网址，没填则回退名称。
+    final linkText = a.linkText;
+    final hasLink = linkText.trim().isNotEmpty;
     return ListTile(
       tileColor: _stripeTint(stripe),
+      contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
       title: Row(
         children: [
-          Flexible(child: Text(a.title.isEmpty ? '(未命名)' : a.title)),
+          Flexible(
+            child: Text(
+              a.title.isEmpty ? '(未命名)' : a.title,
+              style: const TextStyle(fontWeight: FontWeight.w600),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
           // 标题右侧的复制图标：网址/应用名是常用信息，放行内比翻菜单快。
-          // 空标题时不给点（没有东西可复制）。
-          if (hasTitle)
+          // 名称与网址都为空时不给点（没有东西可复制）。
+          if (hasLink)
             IconButton(
               tooltip: '复制网址/应用名',
               visualDensity: VisualDensity.compact,
@@ -555,29 +647,46 @@ class _AccountsPageState extends State<AccountsPage> {
               padding: EdgeInsets.zero,
               iconSize: 17,
               icon: const Icon(Icons.content_copy_outlined),
-              onPressed: () => _copy('网址/应用名', a.title),
+              onPressed: () => _copy('网址/应用名', linkText),
             ),
         ],
       ),
       subtitle: Text('${a.username}  ·  ${daysAgoText(a.updatedAt)}'),
-      leading: Icon(a.isPinned ? Icons.push_pin : Icons.vpn_key),
+      leading: Container(
+        width: 38,
+        height: 38,
+        decoration: BoxDecoration(
+          color: a.isPinned ? scheme.primary.withValues(alpha: 0.10) : scheme.surfaceContainerHigh,
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: Icon(
+          a.isPinned ? Icons.push_pin : Icons.vpn_key,
+          size: 19,
+          color: a.isPinned ? scheme.primary : scheme.onSurfaceVariant,
+        ),
+      ),
       trailing: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
           IconButton(
             tooltip: '复制账号',
-            icon: const Icon(Icons.person_outline),
+            visualDensity: VisualDensity.compact,
+            icon: const Icon(Icons.person_outline, size: 20),
             onPressed: () => _copy('账号', a.username),
           ),
           IconButton(
             tooltip: '复制密码',
-            icon: const Icon(Icons.key_outlined),
-            onPressed: () async {
-              await _copy('密码', a.password);
-              await widget.state.vault.markAccountUsed(a);
-              await widget.state.reload();
-            },
+            visualDensity: VisualDensity.compact,
+            icon: const Icon(Icons.key_outlined, size: 20),
+            onPressed: () => _copyAndMarkPasswordUsed(a),
           ),
+          if (hasUrl(linkText))
+            IconButton(
+              tooltip: '在浏览器打开链接',
+              visualDensity: VisualDensity.compact,
+              icon: const Icon(Icons.open_in_new, size: 20),
+              onPressed: () => _openLink(linkText),
+            ),
           if (warn)
             IconButton(
               tooltip: '云不一致',
@@ -587,12 +696,11 @@ class _AccountsPageState extends State<AccountsPage> {
           PopupMenuButton<String>(
             onSelected: (v) async {
               if (v == 'copy_user') await _copy('账号', a.username);
-              if (v == 'copy_pass') {
-                await _copy('密码', a.password);
-                await widget.state.vault.markAccountUsed(a);
-                await widget.state.reload();
-              }
-              if (v == 'copy_title') await _copy('网址/应用名', a.title);
+              if (v == 'copy_pass') await _copyAndMarkPasswordUsed(a);
+              if (v == 'copy_title') await _copy('网址/应用名', linkText);
+              if (v == 'copy_link') await _copyLink(linkText);
+              if (v == 'open_link') await _openLink(linkText);
+              if (v == 'add_link') await _openEditor(existing: a);
               if (v == 'pin') {
                 await widget.state.vault.togglePinnedAccount(a);
                 await widget.state.reload();
@@ -609,10 +717,15 @@ class _AccountsPageState extends State<AccountsPage> {
               const PopupMenuItem(value: 'copy_pass', child: Text('复制密码')),
               PopupMenuItem(
                 value: 'copy_title',
-                // 标题为空时没有可复制的内容，直接置灰
-                enabled: hasTitle,
+                // 名称与网址都为空时没有可复制的内容，直接置灰
+                enabled: hasLink,
                 child: const Text('复制网址/应用名'),
               ),
+              if (hasUrl(linkText)) ...[
+                const PopupMenuItem(value: 'copy_link', child: Text('复制链接')),
+                const PopupMenuItem(value: 'open_link', child: Text('在浏览器打开链接')),
+              ] else
+                const PopupMenuItem(value: 'add_link', child: Text('添加网址…')),
               PopupMenuItem(value: 'pin', child: Text(a.isPinned ? '取消置顶' : '置顶')),
               const PopupMenuItem(value: 'move', child: Text('移动到文件夹…')),
               const PopupMenuDivider(),
@@ -740,26 +853,37 @@ class _AccountsPageState extends State<AccountsPage> {
   Future<void> _openDetails(AccountRecord a) async {
     final matches = widget.state.vault.accounts.where((x) => x.guid == a.guid).toList();
     final acc = matches.isEmpty ? a : matches.first;
+    final link = acc.linkText;
+    final linkUri = extractUrl(link);
 
     await showModalBottomSheet<void>(
       context: context,
       showDragHandle: true,
       isScrollControlled: true,
-      builder: (context) {
+      builder: (sheetCtx) {
+        // 复制/打开之后自动收起面板：否则面板仍盖在列表上，还得再点一次关闭。
+        // 用户可能在 await 期间自己划掉面板，所以这里容错，别让 pop 抛异常。
+        void closeSheet() {
+          try {
+            final nav = Navigator.of(sheetCtx);
+            if (nav.canPop()) nav.pop();
+          } catch (_) {/* 面板已经不在了 */}
+        }
+
         return Padding(
           padding: EdgeInsets.only(
             left: 16,
             right: 16,
             top: 8,
-            bottom: 16 + MediaQuery.of(context).viewInsets.bottom,
+            bottom: 16 + MediaQuery.of(sheetCtx).viewInsets.bottom,
           ),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Text(acc.title.isEmpty ? '(未命名)' : acc.title, style: Theme.of(context).textTheme.titleLarge),
+              Text(acc.title.isEmpty ? '(未命名)' : acc.title, style: Theme.of(sheetCtx).textTheme.titleLarge),
               const SizedBox(height: 6),
-              Text(daysAgoText(acc.updatedAt), style: Theme.of(context).textTheme.bodySmall),
+              Text(daysAgoText(acc.updatedAt), style: Theme.of(sheetCtx).textTheme.bodySmall),
               const SizedBox(height: 12),
               if (acc.imageMd5 != null && acc.imageMd5!.isNotEmpty) ...[
                 _AccountDetailSheetImage(state: widget.state, acc: acc),
@@ -767,6 +891,40 @@ class _AccountsPageState extends State<AccountsPage> {
               _kv('账号', acc.username),
               const SizedBox(height: 8),
               _kv('密码', '••••••••'),
+              // 网址单独一行：名称是「谁」，网址是「去哪」，分开显示才不会互相干扰。
+              if (linkUri != null) ...[
+                const SizedBox(height: 8),
+                _kv('网址', linkUri.toString()),
+              ] else ...[
+                // 没填网址时不留空白：明确告诉用户这里可以补，并给一键入口。
+                const SizedBox(height: 8),
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const SizedBox(
+                      width: 72,
+                      child: Text('网址', style: TextStyle(fontWeight: FontWeight.w600)),
+                    ),
+                    Expanded(
+                      child: Align(
+                        alignment: Alignment.centerLeft,
+                        child: TextButton(
+                          onPressed: () {
+                            closeSheet();
+                            unawaited(_openEditor(existing: acc));
+                          },
+                          style: TextButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(horizontal: 8),
+                            minimumSize: const Size(0, 32),
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          ),
+                          child: const Text('未填写 —— 点此添加网址'),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
               const SizedBox(height: 8),
               if (acc.phone.isNotEmpty) _kv('手机', acc.phone),
               if (acc.email.isNotEmpty) _kv('邮箱', acc.email),
@@ -775,14 +933,23 @@ class _AccountsPageState extends State<AccountsPage> {
               const SizedBox(height: 12),
               Row(
                 children: [
-                  Expanded(child: OutlinedButton.icon(onPressed: () => _copy('账号', acc.username), icon: const Icon(Icons.copy), label: const Text('复制账号'))),
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      // 先收起面板，再做异步操作：面板消失不该被落库/计数拖住。
+                      onPressed: () {
+                        closeSheet();
+                        unawaited(_copySafe('账号', acc.username));
+                      },
+                      icon: const Icon(Icons.copy),
+                      label: const Text('复制账号'),
+                    ),
+                  ),
                   const SizedBox(width: 8),
                   Expanded(
                     child: FilledButton.icon(
-                      onPressed: () async {
-                        await _copy('密码', acc.password);
-                        await widget.state.vault.markAccountUsed(acc);
-                        await widget.state.reload();
+                      onPressed: () {
+                        closeSheet();
+                        unawaited(_copyAndMarkPasswordUsed(acc));
                       },
                       icon: const Icon(Icons.copy),
                       label: const Text('复制密码'),
@@ -790,6 +957,36 @@ class _AccountsPageState extends State<AccountsPage> {
                   ),
                 ],
               ),
+              if (linkUri != null) ...[
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        onPressed: () {
+                          closeSheet();
+                          unawaited(_copyLinkSafe(link));
+                        },
+                        icon: const Icon(Icons.link),
+                        label: const Text('复制链接'),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: FilledButton.icon(
+                        // 先收起面板再交给浏览器：调起浏览器可能耗时数百毫秒，
+                        // 面板先消失，点完就能看到窗口退场。
+                        onPressed: () {
+                          closeSheet();
+                          unawaited(_openLink(link));
+                        },
+                        icon: const Icon(Icons.open_in_new),
+                        label: const Text('打开链接'),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
             ],
           ),
         );
@@ -874,6 +1071,7 @@ class _AccountDetailSheetImageState extends State<_AccountDetailSheetImage> {
 class _AccountEditorResult {
   _AccountEditorResult({
     required this.title,
+    required this.url,
     required this.username,
     required this.password,
     required this.phone,
@@ -886,6 +1084,7 @@ class _AccountEditorResult {
   });
 
   final String title;
+  final String url;
   final String username;
   final String password;
   final String phone;
@@ -912,12 +1111,26 @@ class _AccountEditorDialog extends StatefulWidget {
 
 class _AccountEditorDialogState extends State<_AccountEditorDialog> {
   late final title = TextEditingController(text: widget.existing?.title ?? '');
+  late final url = TextEditingController(text: widget.existing?.url ?? '');
   late final username = TextEditingController(text: widget.existing?.username ?? '');
   late final password = TextEditingController(text: widget.existing?.password ?? '');
   late final phone = TextEditingController(text: widget.existing?.phone ?? '');
   late final email = TextEditingController(text: widget.existing?.email ?? '');
   late final tags = TextEditingController(text: (widget.existing?.tags ?? const <String>[]).join(','));
   late final remark = TextEditingController(text: widget.existing?.remark ?? '');
+
+  /// 「名称」是否由网址自动识别填入。为 true 时改网址会同步更新名称；
+  /// 用户手动改过名称就置 false，之后不再覆盖他的输入。
+  bool _titleAutoFilled = false;
+
+  /// 程序正在回填名称，避免把回填当成用户输入。
+  bool _settingAutoTitle = false;
+
+  /// 当前网址识别出的站点名（用于输入框下方的提示）。
+  String? _detectedName;
+
+  /// 「名称」框里填的其实是网址（用户的旧习惯），提示保存时会自动拆分。
+  String? _titleLooksLikeUrl;
 
   late String? _folderId = widget.existing?.folderId;
 
@@ -937,11 +1150,71 @@ class _AccountEditorDialogState extends State<_AccountEditorDialog> {
     } else {
       _existingImageDecryptFuture = Future<Uint8List?>.value(null);
     }
+    // 老记录可能把网址写在「名称」里：进来就提示一下，保存时会自动拆开。
+    if (a != null && a.url.trim().isEmpty) {
+      final asUrl = normalizeUrlText(a.title);
+      if (asUrl.isNotEmpty) _titleLooksLikeUrl = asUrl;
+    } else {
+      _detectedName = siteNameFromUrl(url.text);
+      _titleAutoFilled = _detectedName != null && title.text.trim() == _detectedName;
+    }
+  }
+
+  /// 网址变化：能识别出站点名就填进「名称」。
+  ///
+  /// 以下三种情况才覆盖名称，其余一律保留用户自己写的字：
+  /// 1. 名称为空；
+  /// 2. 名称是上一次自动填的（用户没手改过）；
+  /// 3. 名称里存的其实是旧网址（老数据把网址写在名称里）。
+  void _onUrlChanged(String v) {
+    final name = siteNameFromUrl(v);
+    final trimmed = v.trim();
+    if (trimmed.isEmpty) {
+      setState(() {
+        _detectedName = null;
+        _titleLooksLikeUrl = null;
+      });
+      return;
+    }
+    if (name != null) {
+      final cur = title.text.trim();
+      final curIsLegacyUrl = normalizeUrlText(cur).isNotEmpty;
+      if (cur.isEmpty || _titleAutoFilled || curIsLegacyUrl) {
+        _settingAutoTitle = true;
+        title.text = name;
+        _settingAutoTitle = false;
+        _titleAutoFilled = true;
+      }
+    }
+    setState(() {
+      _detectedName = name;
+      // 名称已经被识别结果填好，就不再提示「看起来是网址」。
+      if (_titleAutoFilled) _titleLooksLikeUrl = null;
+    });
+  }
+
+  /// 名称变化：用户手改了名称就不再自动覆盖；若整段像网址则提示会自动拆分。
+  void _onTitleChanged(String v) {
+    if (_settingAutoTitle) return;
+    final asUrl = normalizeUrlText(v);
+    setState(() {
+      _titleAutoFilled = false;
+      _titleLooksLikeUrl = asUrl.isEmpty ? null : asUrl;
+    });
+  }
+
+  /// 网址框右侧「试一下」：用系统浏览器验证地址能否打开。
+  Future<void> _testOpenUrl() async {
+    final err = await openLinkOrError(url.text);
+    if (!mounted) return;
+    if (err == null) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(err)));
   }
 
   @override
   void dispose() {
     title.dispose();
+    url.dispose();
     username.dispose();
     password.dispose();
     phone.dispose();
@@ -978,7 +1251,37 @@ class _AccountEditorDialogState extends State<_AccountEditorDialog> {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              TextField(controller: title, decoration: const InputDecoration(labelText: '网址/APP名', border: OutlineInputBorder())),
+              TextField(
+                controller: title,
+                decoration: InputDecoration(
+                  labelText: '名称（APP 名或网站名）',
+                  border: const OutlineInputBorder(),
+                  helperText: _titleAutoFilled
+                      ? '已按网址自动识别，可直接修改'
+                      : (_titleLooksLikeUrl != null
+                          ? '看起来是网址：保存时会拆成「名称 + 网址」，网址 = ${_titleLooksLikeUrl!}'
+                          : null),
+                  helperMaxLines: 2,
+                ),
+                onChanged: _onTitleChanged,
+              ),
+              const SizedBox(height: 8),
+              TextField(
+                controller: url,
+                decoration: InputDecoration(
+                  labelText: '网址（选填，粘贴后自动识别名称）',
+                  hintText: 'https://example.com',
+                  border: const OutlineInputBorder(),
+                  helperText: _detectedName != null ? '识别为：$_detectedName' : null,
+                  suffixIcon: IconButton(
+                    tooltip: '在浏览器中试打开',
+                    icon: const Icon(Icons.open_in_new, size: 20),
+                    onPressed: _testOpenUrl,
+                  ),
+                ),
+                keyboardType: TextInputType.url,
+                onChanged: _onUrlChanged,
+              ),
               const SizedBox(height: 8),
               TextField(controller: username, decoration: const InputDecoration(labelText: '账号', border: OutlineInputBorder())),
               const SizedBox(height: 8),
@@ -1110,10 +1413,25 @@ class _AccountEditorDialogState extends State<_AccountEditorDialog> {
         TextButton(onPressed: () => Navigator.pop(context), child: const Text('取消')),
         FilledButton(
           onPressed: () {
+            // 保存前统一归位：网址进 url，名称进 title。
+            // 兼容两种输入习惯——网址填在「网址」框，或直接填在「名称」框。
+            var outTitle = title.text.trim();
+            var outUrl = normalizeUrlText(url.text);
+            if (outUrl.isEmpty) {
+              final fromTitle = normalizeUrlText(outTitle);
+              if (fromTitle.isNotEmpty) {
+                outUrl = fromTitle;
+                outTitle = siteNameFromUrl(fromTitle) ?? outTitle;
+              }
+            }
+            if (outTitle.isEmpty && outUrl.isNotEmpty) {
+              outTitle = siteNameFromUrl(outUrl) ?? outUrl;
+            }
             Navigator.pop(
               context,
               _AccountEditorResult(
-                title: title.text.trim(),
+                title: outTitle,
+                url: outUrl,
                 username: username.text.trim(),
                 password: password.text,
                 phone: phone.text.trim(),
