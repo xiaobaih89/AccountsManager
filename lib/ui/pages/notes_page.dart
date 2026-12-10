@@ -291,10 +291,30 @@ class _NotesPageState extends State<NotesPage> {
 
   Widget _noteTile(PrivateNote n, {int stripe = 0}) {
     final warn = widget.state.cloudConflictGuids.contains(n.guid);
+    final scheme = Theme.of(context).colorScheme;
     return ListTile(
       tileColor: _stripeTint(stripe),
-      leading: Icon(n.isPinned ? Icons.push_pin : Icons.lock),
-      title: Text(n.title.isEmpty ? '(未命名)' : n.title),
+      contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+      leading: Container(
+        width: 38,
+        height: 38,
+        decoration: BoxDecoration(
+          color: n.isPinned ? scheme.primary.withValues(alpha: 0.10) : scheme.surfaceContainerHigh,
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: Icon(
+          n.isPinned ? Icons.push_pin : Icons.lock,
+          size: 19,
+          color: n.isPinned ? scheme.primary : scheme.onSurfaceVariant,
+        ),
+      ),
+      title: Text(
+        n.title.isEmpty ? '(未命名)' : n.title,
+        style: const TextStyle(fontWeight: FontWeight.w600),
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+      ),
       subtitle: Text(daysAgoText(n.updatedAt)),
       onTap: () => _openEditor(existing: n),
       trailing: Row(
@@ -530,28 +550,34 @@ class _NotesPageState extends State<NotesPage> {
           IconButton(onPressed: () => _openEditor(), icon: const Icon(Icons.add)),
         ],
       ),
-      body: Column(
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
-            child: TextField(
-              controller: _searchCtrl,
-              decoration: const InputDecoration(prefixIcon: Icon(Icons.search), hintText: '搜索标题/内容/标签', border: OutlineInputBorder()),
-              onChanged: (_) {
-                _debounce?.cancel();
-                _debounce = Timer(const Duration(milliseconds: 120), () {
-                  if (mounted) setState(() {});
-                });
-              },
-            ),
+      // 桌面端宽窗口下居中限宽，避免列表与搜索框被拉成整屏一条。
+      body: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 860),
+          child: Column(
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
+                child: TextField(
+                  controller: _searchCtrl,
+                  decoration: const InputDecoration(prefixIcon: Icon(Icons.search), hintText: '搜索标题/内容/标签', border: OutlineInputBorder()),
+                  onChanged: (_) {
+                    _debounce?.cancel();
+                    _debounce = Timer(const Duration(milliseconds: 120), () {
+                      if (mounted) setState(() {});
+                    });
+                  },
+                ),
+              ),
+              Expanded(
+                child: RefreshIndicator(
+                  onRefresh: _onRefresh,
+                  child: searching ? _buildSearchResults() : _buildGroupedList(),
+                ),
+              ),
+            ],
           ),
-          Expanded(
-            child: RefreshIndicator(
-              onRefresh: _onRefresh,
-              child: searching ? _buildSearchResults() : _buildGroupedList(),
-            ),
-          ),
-        ],
+        ),
       ),
     );
   }

@@ -49,15 +49,46 @@ class _HomePageState extends State<HomePage> {
     return ListenableBuilder(
       listenable: widget.state,
       builder: (context, _) {
+        // 桌面端（窗口足够宽）用侧边导航栏，更符合 Windows 桌面应用习惯；
+        // 窄窗口/移动端退回底部导航。
+        final wide = MediaQuery.sizeOf(context).width >= 720;
+        if (!wide) {
+          return Scaffold(
+            body: pages[_idx],
+            bottomNavigationBar: NavigationBar(
+              selectedIndex: _idx,
+              onDestinationSelected: (v) => setState(() => _idx = v),
+              destinations: const [
+                NavigationDestination(icon: Icon(Icons.vpn_key), label: '账号'),
+                NavigationDestination(icon: Icon(Icons.lock), label: '私密笔记'),
+                NavigationDestination(icon: Icon(Icons.settings), label: '设置'),
+              ],
+            ),
+          );
+        }
         return Scaffold(
-          body: pages[_idx],
-          bottomNavigationBar: NavigationBar(
-            selectedIndex: _idx,
-            onDestinationSelected: (v) => setState(() => _idx = v),
-            destinations: const [
-              NavigationDestination(icon: Icon(Icons.vpn_key), label: '账号'),
-              NavigationDestination(icon: Icon(Icons.lock), label: '私密笔记'),
-              NavigationDestination(icon: Icon(Icons.settings), label: '设置'),
+          body: Row(
+            children: [
+              NavigationRail(
+                selectedIndex: _idx,
+                onDestinationSelected: (v) => setState(() => _idx = v),
+                labelType: NavigationRailLabelType.all,
+                leading: Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: Icon(
+                    Icons.shield_outlined,
+                    size: 28,
+                    color: Theme.of(context).colorScheme.primary,
+                  ),
+                ),
+                destinations: const [
+                  NavigationRailDestination(icon: Icon(Icons.vpn_key_outlined), selectedIcon: Icon(Icons.vpn_key), label: Text('账号')),
+                  NavigationRailDestination(icon: Icon(Icons.lock_outline), selectedIcon: Icon(Icons.lock), label: Text('私密笔记')),
+                  NavigationRailDestination(icon: Icon(Icons.settings_outlined), selectedIcon: Icon(Icons.settings), label: Text('设置')),
+                ],
+              ),
+              const VerticalDivider(thickness: 1, width: 1),
+              Expanded(child: pages[_idx]),
             ],
           ),
         );

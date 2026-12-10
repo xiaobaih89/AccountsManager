@@ -101,19 +101,40 @@ class _UnlockPageState extends State<UnlockPage> {
   @override
   Widget build(BuildContext context) {
     final hasVault = _vaultCount > 0;
+    final scheme = Theme.of(context).colorScheme;
     return Scaffold(
       body: Center(
         child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 420),
+          constraints: const BoxConstraints(maxWidth: 440),
           child: SingleChildScrollView(
-            padding: const EdgeInsets.all(24),
+            padding: const EdgeInsets.all(32),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
+                // 品牌图标
+                Center(
+                  child: Container(
+                    width: 64,
+                    height: 64,
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: Alignment.topLeft,
+                        end: Alignment.bottomRight,
+                        colors: [scheme.primary, scheme.secondary],
+                      ),
+                      borderRadius: BorderRadius.circular(18),
+                    ),
+                    child: const Icon(Icons.shield_outlined, color: Colors.white, size: 34),
+                  ),
+                ),
+                const SizedBox(height: 20),
                 Text(
                   '账号管理器',
-                  style: Theme.of(context).textTheme.headlineMedium,
+                  style: Theme.of(context).textTheme.headlineMedium?.copyWith(
+                        fontWeight: FontWeight.w700,
+                        color: const Color(0xFF1F2937),
+                      ),
                   textAlign: TextAlign.center,
                 ),
                 const SizedBox(height: 8),
@@ -121,46 +142,57 @@ class _UnlockPageState extends State<UnlockPage> {
                   hasVault
                       ? '本机已有 $_vaultCount 个保险库，输入对应主密码解锁。'
                       : '还没有保险库。首次使用请点下方「新建保险库」。',
-                  style: Theme.of(context).textTheme.bodyMedium,
+                  style: Theme.of(context).textTheme.bodyMedium?.copyWith(color: const Color(0xFF6B7280)),
                   textAlign: TextAlign.center,
                 ),
-                const SizedBox(height: 24),
-                ObscuringTextField(
-                  controller: _pwCtrl,
-                  autofocus: true,
-                  decoration: const InputDecoration(
-                    labelText: '主密码',
-                    border: OutlineInputBorder(),
-                  ),
-                  onSubmitted: (_) => _unlock(),
-                ),
-                if (_error != null) ...[
-                  const SizedBox(height: 10),
-                  Text(
-                    _error!,
-                    style: TextStyle(
-                      color: Theme.of(context).colorScheme.error,
-                      fontSize: 13,
+                const SizedBox(height: 28),
+                Card(
+                  child: Padding(
+                    padding: const EdgeInsets.all(20),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        ObscuringTextField(
+                          controller: _pwCtrl,
+                          autofocus: true,
+                          decoration: const InputDecoration(
+                            labelText: '主密码',
+                            prefixIcon: Icon(Icons.lock_outline, size: 20),
+                          ),
+                          onSubmitted: (_) => _unlock(),
+                        ),
+                        if (_error != null) ...[
+                          const SizedBox(height: 12),
+                          Text(
+                            _error!,
+                            style: TextStyle(
+                              color: scheme.error,
+                              fontSize: 13,
+                              height: 1.4,
+                            ),
+                          ),
+                        ],
+                        const SizedBox(height: 16),
+                        FilledButton(
+                          onPressed: _busy ? null : _unlock,
+                          child: _busy
+                              ? const SizedBox(
+                                  height: 18,
+                                  width: 18,
+                                  child: CircularProgressIndicator(strokeWidth: 2),
+                                )
+                              : const Text('解锁'),
+                        ),
+                        const SizedBox(height: 4),
+                        TextButton(
+                          onPressed: _busy ? null : _create,
+                          child: const Text('首次使用？新建保险库'),
+                        ),
+                      ],
                     ),
                   ),
-                ],
-                const SizedBox(height: 16),
-                FilledButton(
-                  onPressed: _busy ? null : _unlock,
-                  child: _busy
-                      ? const SizedBox(
-                          height: 18,
-                          width: 18,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : const Text('解锁'),
                 ),
-                const SizedBox(height: 8),
-                TextButton(
-                  onPressed: _busy ? null : _create,
-                  child: const Text('首次使用？新建保险库'),
-                ),
-                const SizedBox(height: 24),
+                const SizedBox(height: 20),
                 Text(
                   '主密码至少 10 位，需包含大小写字母、数字和特殊字符。\n'
                   '忘记主密码将无法恢复数据。',

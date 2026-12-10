@@ -118,9 +118,12 @@ class _SettingsPageState extends State<SettingsPage> {
           ),
         ],
       ),
-      body: ListView(
-        padding: const EdgeInsets.all(12),
-        children: [
+      body: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 720),
+          child: ListView(
+            padding: const EdgeInsets.fromLTRB(20, 8, 20, 32),
+            children: [
           _sectionTitle('安全'),
           SwitchListTile(
             value: s.blockScreenshot,
@@ -336,6 +339,8 @@ class _SettingsPageState extends State<SettingsPage> {
             label: const Text('测试云同步配置'),
           ),
         ],
+          ),
+        ),
       ),
     );
   }
@@ -364,9 +369,31 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 
   Widget _sectionTitle(String t) {
+    final scheme = Theme.of(context).colorScheme;
     return Padding(
-      padding: const EdgeInsets.fromLTRB(4, 8, 4, 4),
-      child: Text(t, style: Theme.of(context).textTheme.titleMedium),
+      padding: const EdgeInsets.fromLTRB(4, 20, 4, 8),
+      child: Row(
+        children: [
+          Container(
+            width: 4,
+            height: 16,
+            decoration: BoxDecoration(
+              color: scheme.primary,
+              borderRadius: BorderRadius.circular(2),
+            ),
+          ),
+          const SizedBox(width: 10),
+          Text(
+            t,
+            style: TextStyle(
+              fontSize: 14,
+              fontWeight: FontWeight.w700,
+              color: scheme.onSurface,
+              letterSpacing: 0.3,
+            ),
+          ),
+        ],
+      ),
     );
   }
 
